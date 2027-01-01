@@ -121,18 +121,25 @@ def call_vllm(
 
 
 class TransformersRunner:
-    def __init__(self, model_path: str, dtype: str = "bfloat16") -> None:
+    def __init__(
+        self,
+        model_path: str,
+        dtype: str = "bfloat16",
+        attn_implementation: str = "eager",
+    ) -> None:
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         torch_dtype = getattr(torch, dtype, torch.bfloat16)
         self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-        self.model = AutoModelForCausalLM.from_pretrained(
-            model_path,
-            torch_dtype=torch_dtype,
-            device_map="auto",
-            trust_remote_code=True,
-        )
+        load_kwargs: dict[str, Any] = {
+            "torch_dtype": torch_dtype,
+            "device_map": "auto",
+            "trust_remote_code": True,
+        }
+        if attn_implementation:
+            load_kwargs["attn_implementation"] = attn_implementation
+        self.model = AutoModelForCausalLM.from_pretrained(model_path, **load_kwargs)
         self.model.eval()
         self._torch = torch
 
@@ -183,6 +190,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--dtype", default="bfloat16", help="transformers 权重精度（默认 bfloat16）"
     )
+    parser.add_argument(
+        "--attn-implementation",
+        default="eager",
+        help="transformers 注意力实现（海光 DTK 推荐 eager）",
+    )
     parser.add_argument("--temperature", type=float, default=0.1, help="采样温度（默认 0.1）")
     parser.add_argument("--max-tokens", type=int, default=384, help="最大生成 token 数")
     parser.add_argument("--timeout", type=float, default=60.0, help="单条请求超时秒数")
@@ -199,7 +211,11 @@ def main(argv: list[str] | None = None) -> int:
 
     tf_runner: TransformersRunner | None = None
     if args.mode == "transformers":
-        tf_runner = TransformersRunner(args.model, dtype=args.dtype)
+        tf_runner = TransformersRunner(
+            args.model,
+            dtype=args.dtype,
+            attn_implementation=args.attn_implementation,
+        )
 
     total_in_tok = 0
     total_out_tok = 0
