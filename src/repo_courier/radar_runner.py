@@ -27,6 +27,7 @@ from .database import RadarDatabase
 from .llm_client import ModelClient
 from .ranking import FeedbackRecord, RankingConfig, RankingEntry, rank_candidates
 from .sources import SourceAdapter, SourceCollector, default_adapters
+from .sources.linuxdo import DEFAULT_LINUXDO_URL
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +105,15 @@ def default_radar_sources() -> list[Source]:
                 "limit": 15,
                 "discovered_via": "WB-02 GitHub Search",
             },
+        ),
+        Source(
+            source_id="linuxdo-latest",
+            platform="linuxdo",
+            name="Linux.do 最新主题",
+            url=DEFAULT_LINUXDO_URL,
+            state="core",
+            use_proxy=True,
+            config={"limit": 20, "discovered_via": "WB-02 10808 代理 curl_cffi 实测验证"},
         ),
     ]
 

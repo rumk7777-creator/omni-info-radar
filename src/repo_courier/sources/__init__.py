@@ -1,6 +1,7 @@
 from .base import CollectionBatch, RawFetch, SourceAdapter, SourceCollector, SourceResult
 from .github_search import GitHubSearchAdapter
 from .hn import HackerNewsCommentsAdapter
+from .linuxdo import LinuxDoAdapter
 from .rss import RssAtomAdapter
 from .v2ex import V2exPublicAdapter
 
@@ -10,6 +11,7 @@ def default_adapters() -> dict[str, SourceAdapter]:
     github = GitHubSearchAdapter()
     hn = HackerNewsCommentsAdapter()
     v2ex = V2exPublicAdapter()
+    linuxdo = LinuxDoAdapter()
     return {
         "rss": rss,
         "atom": rss,
@@ -17,6 +19,7 @@ def default_adapters() -> dict[str, SourceAdapter]:
         "hackernews": hn,
         "hn": hn,
         "v2ex": v2ex,
+        "linuxdo": linuxdo,
     }
 
 
@@ -24,6 +27,7 @@ __all__ = [
     "CollectionBatch",
     "GitHubSearchAdapter",
     "HackerNewsCommentsAdapter",
+    "LinuxDoAdapter",
     "RawFetch",
     "RssAtomAdapter",
     "SourceAdapter",
