@@ -242,6 +242,7 @@ class RadarRunSummary:
     pending_count: int
     rejected_count: int
     used_llm: bool
+    failures: tuple[tuple[str, str], ...] = ()
 
 
 def run_radar(
@@ -381,6 +382,11 @@ def run_radar(
                 run_status = "partial"
             db.commit_run(run_id, resolved_daily, status=run_status)
 
+            failure_pairs = tuple(
+                (res.attempt.source_id, res.attempt.reason)
+                for res in batch.results
+                if res.attempt.status != "ok"
+            )
             return RadarRunSummary(
                 run_id=run_id,
                 db_path=resolved_db,
@@ -393,6 +399,7 @@ def run_radar(
                 pending_count=len(ranked.pending),
                 rejected_count=len(ranked.rejected),
                 used_llm=used_llm,
+                failures=failure_pairs,
             )
     finally:
         if owned_client and model_client is not None:
@@ -454,6 +461,10 @@ def main(argv: list[str] | None = None) -> int:
         f"今日精选 {summary.today_count} 条，待补抓 {summary.pending_count} 条，"
         f"过滤 {summary.rejected_count} 条"
     )
+    if summary.failures:
+        print("失败明细：")
+        for source_id, reason in summary.failures:
+            print(f"  - {source_id}: {reason}")
     print(f"SQLite：{summary.db_path}")
     print(f"Daily JSON：{summary.daily_path}")
     return 0
