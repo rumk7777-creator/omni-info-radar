@@ -59,6 +59,7 @@ class RankingConfig:
     star_bonus: float = 0.0
     today_limit: int = 10
     explore_max: int = 2
+    max_per_source: int = 0
     retention_days: int = 30
 
     @classmethod
@@ -291,6 +292,18 @@ def rank_candidates(
                 output.pending.append(ranked)
             continue
 
+        if candidate.stage == "rejected":
+            updated = replace(
+                candidate,
+                score_version=cfg.version,
+                score=None,
+                status="dropped",
+                drop_stage=candidate.drop_stage or "ai_screen",
+                drop_reason=candidate.drop_reason or candidate.reason,
+            )
+            output.rejected.append(RankedItem(item=item, candidate=updated, analysis=analysis))
+            continue
+
         if candidate.stage == "folded":
             updated = replace(
                 candidate,
@@ -359,14 +372,22 @@ def rank_candidates(
 
     sorted_today = _sort_with_near_tiebreak(today_pool, cfg.near_points)
     explore_used = 0
+    per_source_counts: dict[str, int] = {}
     for ranked in sorted_today:
         if len(output.today) >= cfg.today_limit:
             break
+        if cfg.max_per_source > 0:
+            src_key = ranked.item.source_id or ranked.item.source_platform
+            if per_source_counts.get(src_key, 0) >= cfg.max_per_source:
+                continue
         if ranked.candidate.stage == "explore":
             if explore_used >= cfg.explore_max:
                 continue
             explore_used += 1
         output.today.append(ranked)
+        if cfg.max_per_source > 0:
+            src_key = ranked.item.source_id or ranked.item.source_platform
+            per_source_counts[src_key] = per_source_counts.get(src_key, 0) + 1
 
     return output
 

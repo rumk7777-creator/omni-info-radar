@@ -113,6 +113,42 @@ def test_linuxdo_adapter_skips_proxy_when_disabled(monkeypatch: pytest.MonkeyPat
     assert seen_proxies == [None]
 
 
+def test_linuxdo_adapter_fetches_detail_and_filters_low_likes() -> None:
+    def fake_fetch(url: str, proxy: str | None) -> dict[str, Any]:
+        del proxy
+        if url.endswith("/t/50001.json"):
+            return {
+                "post_stream": {
+                    "posts": [
+                        {"username": "neo", "cooked": "<p>完整复现步骤与代理分流配置。</p>"},
+                        {
+                            "username": "morpheus",
+                            "cooked": "<p>补充一个实测更稳的参数配置方案，延迟减半。</p>",
+                            "score": 15,
+                            "actions_summary": [{"id": 2, "count": 9}],
+                        },
+                    ]
+                }
+            }
+        return _sample_payload()
+
+    source = Source(
+        source_id="linuxdo-top",
+        platform="linuxdo",
+        name="Linux.do 今日热榜",
+        url=DEFAULT_LINUXDO_URL,
+        use_proxy=False,
+        config={"min_likes": 5, "fetch_detail_limit": 2},
+    )
+    fetched = LinuxDoAdapter(fetcher=fake_fetch).fetch(source)
+    assert len(fetched.items) == 1
+    item = fetched.items[0]
+    assert item.content_status == "full"
+    assert "【主帖内容】" in item.content
+    assert "【高赞回复】" in item.content
+    assert "morpheus" in item.content
+
+
 def test_linuxdo_registered_in_defaults() -> None:
     assert "linuxdo" in default_adapters()
     assert "linuxdo-latest" in {src.source_id for src in default_radar_sources()}

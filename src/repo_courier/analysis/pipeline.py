@@ -388,11 +388,12 @@ class AnalysisPipeline:
             )
         evidence = self._evidence_from(per_item.get("evidence"))
         claim = str(per_item.get("claim") or "").strip()
+        brief = str(per_item.get("brief") or "").strip()
         topics = self._strings_from(per_item.get("topics"))
         unknowns = self._strings_from(per_item.get("unknowns"))
 
         # 无任何实质输出（主题/结论/证据全空）视为模型未给出可用结论 → 降级。
-        if not topics and not claim and not evidence:
+        if not topics and not claim and not brief and not evidence:
             return AnalyzedItem(
                 item=item,
                 analysis=Analysis.fallback(item_id, kind=kind, unknowns=[_FALLBACK_UNKNOWN]),
@@ -405,6 +406,7 @@ class AnalysisPipeline:
             topics=topics,
             kind=str(per_item.get("kind") or kind),
             claim=claim,
+            brief=brief,
             evidence=evidence,
             unknowns=unknowns,
             analysis_status="ok",

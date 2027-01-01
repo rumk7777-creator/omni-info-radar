@@ -28,7 +28,7 @@ from .env_loader import load_dotenv
 from .llm_client import ModelClient
 from .ranking import FeedbackRecord, RankingConfig, RankingEntry, rank_candidates
 from .sources import SourceAdapter, SourceCollector, default_adapters
-from .sources.linuxdo import DEFAULT_LINUXDO_URL
+from .sources.linuxdo import DEFAULT_LINUXDO_TOP_URL
 
 logger = logging.getLogger(__name__)
 
@@ -110,11 +110,16 @@ def default_radar_sources() -> list[Source]:
         Source(
             source_id="linuxdo-latest",
             platform="linuxdo",
-            name="Linux.do 最新主题",
-            url=DEFAULT_LINUXDO_URL,
+            name="Linux.do 今日热榜",
+            url=DEFAULT_LINUXDO_TOP_URL,
             state="core",
             use_proxy=True,
-            config={"limit": 20, "discovered_via": "WB-02 10808 代理 curl_cffi 实测验证"},
+            config={
+                "limit": 12,
+                "min_likes": 5,
+                "fetch_detail_limit": 8,
+                "discovered_via": "WB-02 Linux.do 今日热榜 + 正文与热评",
+            },
         ),
     ]
 
@@ -198,6 +203,7 @@ def _to_storage_analysis(analyzed: AnalyzedItem, model_name: str) -> Analysis:
         topics=list(src.topics),
         kind=src.kind or "post",
         claim=src.claim,
+        brief=src.brief,
         evidence=[ev.to_dict() for ev in src.evidence],
         unknowns=list(src.unknowns),
         analysis_status=src.analysis_status,
@@ -314,7 +320,8 @@ def run_radar(
                 pipeline = AnalysisPipeline(model_client, model_name=model_name)
                 pipeline_result = pipeline.run(
                     [item.to_dict() for item in items],
-                    profile_tags=profile_tags or ["AI 协作", "开源工具"],
+                    profile_tags=profile_tags
+                    or ["AI 实用玩法", "AI 编程与 Agent", "开源工具", "前沿模型动态"],
                 )
                 for analyzed in pipeline_result.items:
                     analyzed_map[analyzed.analysis.item_id] = analyzed
@@ -323,12 +330,19 @@ def run_radar(
             entries: list[RankingEntry] = []
             for item in items:
                 analyzed = analyzed_map.get(item.item_id)
+                ai_low_value = False
                 if analyzed is not None:
                     storage_analysis = _to_storage_analysis(analyzed, model_name)
                     dims = analyzed.dimensions.to_dict()
                     incomplete = not analyzed.dimensions.is_complete()
                     if incomplete and item.content_status != "title_only":
                         dims = rule_fallback_dimensions(item)
+                    if (
+                        storage_analysis.analysis_status == "ok"
+                        and dims.get("long_term") == 0
+                        and dims.get("utility_or_inspiration") == 0
+                    ):
+                        ai_low_value = True
                     reason = storage_analysis.claim or item.summary or item.title
                 else:
                     is_title_only = item.content_status == "title_only"
@@ -357,15 +371,20 @@ def run_radar(
                         else (item.summary or item.title)[:120]
                     )
 
+                stage = "pending" if item.content_status == "title_only" else "main"
+                if ai_low_value:
+                    stage = "rejected"
                 candidate = Candidate(
                     run_id=run_id,
                     item_id=item.item_id,
                     need_id="ai-practice",
                     score_version=cfg.version,
                     event_id=str(item.metadata.get("event_id") or item.item_id),
-                    stage="pending" if item.content_status == "title_only" else "main",
-                    reason=reason,
+                    stage=stage,
+                    reason="AI 判定为低价值/无关水帖" if ai_low_value else reason,
                     why=reason,
+                    drop_stage="ai_screen" if ai_low_value else "",
+                    drop_reason="AI 判定为低价值/无关水帖" if ai_low_value else "",
                 )
                 entries.append(
                     RankingEntry(
@@ -484,7 +503,9 @@ def main(argv: list[str] | None = None) -> int:
             sources = [src for src in sources if src.source_id in wanted]
             if not sources:
                 raise ValueError(f"未匹配到指定信源: {args.only}")
-        cfg = RankingConfig(today_limit=_resolve_today_limit(args.today_limit))
+        today_limit = _resolve_today_limit(args.today_limit)
+        per_source_cap = max(4, today_limit // 3) if not args.only else 0
+        cfg = RankingConfig(today_limit=today_limit, max_per_source=per_source_cap)
         summary = run_radar(
             db_path=args.db,
             daily_path=args.daily,

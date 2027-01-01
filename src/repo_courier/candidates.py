@@ -106,6 +106,7 @@ class Analysis(Record):
     topics: list[str] = field(default_factory=list)
     kind: str = "post"
     claim: str = ""
+    brief: str = ""
     evidence: list[dict[str, Any]] = field(default_factory=list)
     unknowns: list[str] = field(default_factory=list)
     analysis_status: str = "pending"

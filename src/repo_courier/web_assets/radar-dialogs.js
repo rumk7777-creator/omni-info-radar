@@ -38,16 +38,46 @@
     const finding = A.fragments.findingOf(entry);
     const body = div("stack");
     body.append(A.fragments.metaLine(entry), el("h1", { text: entry.item.title || entry.item.item_id }));
-    body.append(div("evidence", el("h3", { class: "green", text: t("why") }), el("p", { class: "desc", text: entry.candidate.why || entry.candidate.reason || "—" })));
-    body.append(el("p", { class: "desc" + (finding.pending ? " pending" : finding.low ? " lead" : ""), text: finding.pending ? t("pendingBody") : (finding.low ? t("lead") + "：" : "") + finding.text }));
+    const oneLiner = finding.pending
+      ? t("pendingBody")
+      : (finding.low ? t("lead") + "：" : "") + finding.text;
+    const brief = String((entry.analysis && entry.analysis.brief) || "").trim();
+    body.append(
+      div(
+        "evidence",
+        el("h3", { class: "green", text: "一句话概括" }),
+        el("p", { class: "desc" + (finding.pending ? " pending" : finding.low ? " lead" : ""), text: oneLiner }),
+      ),
+    );
+    if (brief) {
+      body.append(
+        div(
+          "",
+          el("h3", { text: "大致介绍" }),
+          el("p", { class: "desc", text: brief }),
+        ),
+      );
+    }
     const sections = Core.originalSections(entry);
-    const stepParts = flat([
-      sections.steps.length ? el("ul", {}, sections.steps.map((line) => el("li", { text: line }))) : "",
-      sections.effects.length ? el("ul", {}, sections.effects.map((line) => el("li", { text: line }))) : "",
-      !sections.steps.length && !sections.effects.length ? el("p", { class: "desc", text: sections.excerpt || t("noSteps") }) : "",
-      !sections.steps.length && !sections.effects.length && sections.excerpt ? el("p", { class: "tiny", text: t("excerptNote") }) : "",
-    ]);
-    body.append(div("", el("h3", { text: t("steps") }), ...stepParts));
+    if (sections.steps.length || sections.effects.length) {
+      const stepParts = flat([
+        sections.steps.length ? el("ul", {}, sections.steps.map((line) => el("li", { text: line }))) : "",
+        sections.effects.length ? el("ul", {}, sections.effects.map((line) => el("li", { text: line }))) : "",
+      ]);
+      body.append(div("", el("h3", { text: t("steps") }), ...stepParts));
+    } else if (sections.excerpt) {
+      if (!brief) {
+        body.append(div("", el("h3", { text: "内容摘录" }), el("p", { class: "desc", text: sections.excerpt })));
+      } else {
+        const rawBox = el(
+          "details",
+          { class: "tiny" },
+          el("summary", { text: "展开原始正文/摘录" }),
+          el("p", { class: "desc", text: sections.excerpt }),
+        );
+        body.append(rawBox);
+      }
+    }
     const limits = Core.originalSections(entry).limitations.filter(Boolean);
     const unknowns = (entry.analysis.unknowns || []).filter(Boolean);
     body.append(div("", el("h3", { text: t("limits") }),

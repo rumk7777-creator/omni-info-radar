@@ -69,12 +69,13 @@ class Analysis:
     topics: list[str] = field(default_factory=list)
     kind: str = ""
     claim: str = ""
+    brief: str = ""
     evidence: list[Evidence] = field(default_factory=list)
     unknowns: list[str] = field(default_factory=list)
     analysis_status: str = "pending"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "item_id": self.item_id,
             "topics": list(self.topics),
             "kind": self.kind,
@@ -83,6 +84,9 @@ class Analysis:
             "unknowns": list(self.unknowns),
             "analysis_status": self.analysis_status,
         }
+        if self.brief:
+            payload["brief"] = self.brief
+        return payload
 
     @classmethod
     def pending(

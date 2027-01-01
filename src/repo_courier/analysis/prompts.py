@@ -12,8 +12,8 @@ from collections.abc import Mapping
 from typing import Any
 
 # Prompt 版本号：改动输出契约或措辞时递增，触发缓存失效。
-SCREEN_PROMPT_VERSION = "screen.v1"
-DEEP_PROMPT_VERSION = "deep.v1"
+SCREEN_PROMPT_VERSION = "screen.v2"
+DEEP_PROMPT_VERSION = "deep.v2"
 
 # 六维评分键（与 defaults.json weights 对齐），随 Prompt 契约下发给模型。
 _DIMENSION_KEYS = (
@@ -25,15 +25,16 @@ _DIMENSION_KEYS = (
     "temporary",
 )
 
-DEFAULT_PROFILE_TAGS = ("agent", "llm", "mcp", "ai")
+DEFAULT_PROFILE_TAGS = ("AI 实用玩法", "AI 编程与 Agent", "开源工具", "前沿模型动态")
 
 
 def _public_item_view(item: Mapping[str, Any]) -> dict[str, Any]:
     """只取公开字段，避免把元数据中的私密内容透传给模型。"""
+    raw_content = str(item.get("content", "") or item.get("summary", ""))
     return {
         "item_id": item.get("item_id", ""),
         "title": item.get("title", ""),
-        "content": item.get("content", "") or item.get("summary", ""),
+        "content": raw_content[:2000],
         "content_type": item.get("content_type", ""),
         "content_status": item.get("content_status", ""),
         "url": item.get("url", ""),
@@ -51,29 +52,36 @@ def build_screen_messages(
 ) -> list[dict[str, str]]:
     """构造一批（默认 10 条）粗筛请求。
 
-    要求模型仅就给定材料做克制的判断，逐条返回 topics/kind/claim/evidence/
-    unknowns/六维分；无依据必须置空并在 unknowns 注明，禁止臆造。
+    要求模型严格过滤灌水/无干货帖，对有价值内容用直白中文概括项目/帖子定位与简要介绍。
     """
     tags = profile_tags or list(DEFAULT_PROFILE_TAGS)
     language_rule = (
         "Use concise English; keep original technical terms."
         if output_language == "en"
-        else "用简洁中文提炼，保留原文术语与出处。"
+        else "全程用通俗直白的中文输出，保留必要专有名词，禁止直接照抄英文简介。"
     )
     system = (
-        "你是情报筛选分析器。只依据给定公开材料做克制判断，不得臆造。"
+        "你是个人 AI 情报雷达主编兼严格筛选器。只依据给定公开材料判断，不得臆造。"
         f"{language_rule}"
+        "严格过滤无实用价值的水帖：纯吐槽、账号封禁/找回求助、纯伸手提问无解法、"
+        "薅羊毛/额度抱怨、与 AI 或软件工程无关的日常水帖，必须将 long_term 与 "
+        "utility_or_inspiration 均评为 0 分，并在 unknowns 注明“低价值水帖/无实用干货”。"
         "证据来源 basis 只取 official/firsthand/independent/secondary/unverified/unknown。"
-        "无依据结论一律置空并在 unknowns 说明；未证实线索标 unverified。"
     )
     user = (
         "关注主题标签："
         + "、".join(tags)
         + "\n"
-        + "对下面每条 item 输出 JSON 对象（键为 item_id），每项含字段："
-        "topics(字符串数组)、kind(取 content_type)、claim(一句话结论，无依据为空串)、"
-        "evidence([{url,locator,basis}])、unknowns(字符串数组)、"
-        "dimensions(六维 0-3 整数，未知为 null：long_term/evidence/novelty/"
+        + "对下面每条 item 输出 JSON 对象（键为 item_id），每项含字段：\n"
+        "- topics(1-3个简短中文主题词数组)\n"
+        "- kind(取 content_type)\n"
+        "- claim(一句直白中文概括：30-60字，说清这个项目/帖子是干什么的、"
+        "解决什么问题或给出了什么实用玩法；若材料仅有无信息标题则置空)\n"
+        "- brief(3-4句中文导读：大致介绍核心功能/实用做法/评论区有效方案"
+        "以及适用场景，让读者不用啃英文原文就能看懂)\n"
+        "- evidence([{url,locator,basis}])\n"
+        "- unknowns(字符串数组，记录局限或未知项)\n"
+        "- dimensions(六维 0-3 整数，未知为 null：long_term/evidence/novelty/"
         "utility_or_inspiration/format/temporary)。\n"
         + json.dumps([_public_item_view(item) for item in batch], ensure_ascii=False)
     )
@@ -89,26 +97,34 @@ def build_deep_messages(
     *,
     output_language: str = "zh",
 ) -> list[dict[str, str]]:
-    """构造单条证据精析请求：聚焦依据、出处与未知项。"""
+    """构造单条证据精析请求：聚焦中文定位概括、核心亮点、评论区实用结论与局限。"""
     tags = profile_tags or list(DEFAULT_PROFILE_TAGS)
     language_rule = (
         "Use concise English; keep original technical terms."
         if output_language == "en"
-        else "用简洁中文提炼，保留原文术语与出处。"
+        else "全程用通俗直白的中文输出，保留必要专有名词，禁止堆砌英文原文。"
     )
     system = (
-        "你是证据精析分析器。对单条材料做更细的依据审查，不得臆造。"
+        "你是个人 AI 情报雷达深度编辑。对单条材料提炼清晰可读的中文导读，不得臆造。"
         f"{language_rule}"
+        "如果该帖属于纯吐槽、账号封禁求助或无实际干货的水帖，必须将 long_term 与 "
+        "utility_or_inspiration 均评为 0 分并在 unknowns 说明。"
         "basis 只取 official/firsthand/independent/secondary/unverified/unknown。"
-        "claim 只陈述可被材料支撑的结论；无法支撑则置空并在 unknowns 说明。"
     )
     user = (
         "关注主题标签："
         + "、".join(tags)
         + "\n单条材料："
         + json.dumps(_public_item_view(item), ensure_ascii=False)
-        + "\n输出 JSON 对象：topics/kind/claim/evidence([{url,locator,basis}])/"
-        "unknowns/dimensions("
+        + "\n输出 JSON 对象：\n"
+        "- topics(1-3个简短中文主题词)\n"
+        "- kind(取 content_type)\n"
+        "- claim(一句直白中文概括：30-60字，一眼看懂这个项目/帖子是干什么的)\n"
+        "- brief(3-5句中文大致介绍：说明核心作用、具体实用玩法或高赞回复里的"
+        "有效解法，以及适合谁用)\n"
+        "- evidence([{url,locator,basis}])\n"
+        "- unknowns(局限、前提条件或待核实项)\n"
+        "- dimensions("
         + "/".join(_DIMENSION_KEYS)
         + " 六维 0-3 整数，未知 null)。"
     )
