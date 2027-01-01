@@ -368,7 +368,9 @@ def rank_candidates(
             today_pool.append(ranked)
 
     sorted_classic = _sort_with_near_tiebreak(classic_pool, cfg.near_points)
-    output.classic.extend(sorted_classic)
+    for pos, ranked in enumerate(sorted_classic, start=1):
+        ranked.candidate = replace(ranked.candidate, rank_position=pos)
+        output.classic.append(ranked)
 
     sorted_today = _sort_with_near_tiebreak(today_pool, cfg.near_points)
     explore_used = 0
@@ -384,6 +386,7 @@ def rank_candidates(
             if explore_used >= cfg.explore_max:
                 continue
             explore_used += 1
+        ranked.candidate = replace(ranked.candidate, rank_position=len(output.today) + 1)
         output.today.append(ranked)
         if cfg.max_per_source > 0:
             src_key = ranked.item.source_id or ranked.item.source_platform

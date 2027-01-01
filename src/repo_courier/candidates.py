@@ -132,6 +132,7 @@ class Candidate(Record):
     status: str = "active"
     drop_stage: str = ""
     drop_reason: str = ""
+    rank_position: int | None = None
     created_at: str = field(default_factory=utc_now_iso)
 
     def __post_init__(self) -> None:

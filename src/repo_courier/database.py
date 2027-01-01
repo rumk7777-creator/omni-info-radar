@@ -1002,6 +1002,8 @@ class RadarDatabase:
         candidates = self.list_candidates(run_id, stages=stages)
         candidates.sort(
             key=lambda candidate: (
+                candidate.rank_position is None,
+                candidate.rank_position if candidate.rank_position is not None else 0,
                 candidate.score is None,
                 -(candidate.score or 0),
                 candidate.item_id,
@@ -1052,7 +1054,14 @@ class RadarDatabase:
         if run is None:
             raise KeyError(f"未知 run_id: {run_id}")
         selected = self.list_candidates(run_id, stages={"main", "explore", "classic"})
-        selected.sort(key=lambda candidate: (-(candidate.score or 0), candidate.item_id))
+        selected.sort(
+            key=lambda candidate: (
+                candidate.rank_position is None,
+                candidate.rank_position if candidate.rank_position is not None else 0,
+                -(candidate.score or 0),
+                candidate.item_id,
+            )
+        )
         repositories = []
         grouped: dict[str, dict[str, Any]] = {}
         scanned: dict[str, int] = {}
