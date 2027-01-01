@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 RADAR_API_PREFIX = "/api/radar/v1"
 GRADES = ("A", "B", "C", "D", "E")
-FEED_VIEWS = ("today", "classic")
+FEED_VIEWS = ("today", "classic", "archive")
 SOURCE_STATES = ("observing", "core", "removed")
 RUN_MODES = ("refresh", "investigate")
 MOCK_DIR = Path(__file__).with_name("web_assets") / "mock"
@@ -120,6 +120,8 @@ class MockPackProvider:
 
     def feed(self, view: str) -> dict[str, Any]:
         path = self.pack_dir / f"feed-{view}.json"
+        if not path.is_file() and view == "archive":
+            path = self.pack_dir / "feed-today.json"
         if not path.is_file():
             raise FeedUnavailable(f"缺少样本文件: {path}")
         try:
@@ -372,7 +374,7 @@ def create_radar_router(
     @router.get("/feed")
     def get_feed(view: str = "today") -> dict[str, Any]:
         if view not in FEED_VIEWS:
-            raise HTTPException(status_code=400, detail="view 仅支持 today 或 classic")
+            raise HTTPException(status_code=400, detail="view 仅支持 today、classic 或 archive")
         try:
             feed = provider.feed(view)
         except FeedUnavailable as exc:

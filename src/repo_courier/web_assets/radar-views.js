@@ -165,11 +165,12 @@
     const route = state.route;
     if (route.page === "saved") return A.allLoadedEntries().filter(({ feed, entry }) => A.feedbackState(A.keyOf(feed, entry)).saved);
     if (state.q.trim()) return A.allLoadedEntries().filter(({ entry }) => Core.searchMatches(entry, state.q));
-    const feed = state.feeds.get(route.page === "classic" ? "classic" : "today");
+    const view = route.page === "classic" ? "classic" : route.page === "archive" ? "archive" : "today";
+    const feed = state.feeds.get(view);
     if (!feed) return [];
     const filters = { topic: route.topic, source: route.source, evidenceOnly: route.evidence };
     return feed.items
-      .filter((entry) => route.page === "classic" || (Core.matchesTab(entry, route.tab) && Core.matchesFilters(entry, filters)))
+      .filter((entry) => route.page !== "today" || (Core.matchesTab(entry, route.tab) && Core.matchesFilters(entry, filters)))
       .map((entry) => ({ feed, entry }));
   }
   function sheetEntries(list, byEvent) {
@@ -253,6 +254,7 @@
   function emptyFor(view, feed) {
     const meta = state.feedMeta.get(view) || {};
     if (state.route.page === "saved") return emptyNode("bookmark", t("emptySavedTitle"), t("emptySavedBody"), [btn({ class: "btn", dataset: { page: "today" } }, t("backHome"))]);
+    if (state.route.page === "archive") return emptyNode("scan", t("emptyArchiveTitle"), t("emptyArchiveBody"), [btn({ class: "btn", dataset: { page: "today" } }, t("backHome"))]);
     if (state.q.trim() || filtersActive()) return emptyNode("search", t("emptySearchTitle"), t("emptySearchBody"), [btn({ class: "btn", dataset: { page: "today" } }, t("backHome"))]);
     if (meta.error) return emptyNode("alert", t("noReadable"), t("collectFailedBody"), [retryButton()]);
     if (feed.items.length === 0 && feed.failures.length && !meta.fromCache) return emptyNode("alert", t("collectFailedTitle"), t("collectFailedBody"), [retryButton()]);
@@ -269,7 +271,7 @@
     const feed = state.feeds.get(view) || state.feeds.get("today");
     const list = currentList();
     const isToday = state.route.page === "today" && !state.q.trim();
-    const title = state.q.trim() ? t("searchResults") : state.route.page === "saved" ? t("navSaved") : view === "classic" ? t("navClassic") : (state.route.topic || t("navToday"));
+    const title = state.q.trim() ? t("searchResults") : state.route.page === "saved" ? t("navSaved") : view === "classic" ? t("navClassic") : view === "archive" ? t("navArchive") : (state.route.topic || t("navToday"));
     const sub = [];
     if (isToday) sub.push(el("span", { text: Core.todayLabel(state.lang) }));
     sub.push(el("span", { text: t("lastUpdate") + "：" + (feed.lastUpdated ? Core.formatDateTime(feed.lastUpdated, state.lang) : t("noUpdate")) }));
@@ -372,7 +374,7 @@
     document.title = state.lang === "en" ? "RepoCourier · Personal radar" : "RepoCourier · 个人情报雷达";
     const nav = document.getElementById("nav");
     nav.replaceChildren();
-    [["today", "navToday"], ["saved", "navSaved"], ["classic", "navClassic"], ["sources", "navSources"]].forEach(([page, key]) => {
+    [["today", "navToday"], ["archive", "navArchive"], ["saved", "navSaved"], ["classic", "navClassic"], ["sources", "navSources"]].forEach(([page, key]) => {
       const on = state.route.page === page && !state.q.trim() && !state.investigate;
       nav.append(btn({ class: on ? "on" : "", dataset: { page }, "aria-current": on ? "page" : "false" }, t(key)));
     });
@@ -399,11 +401,13 @@
     if (token !== state.renderToken) return;
     if (state.route.page === "classic" || state.route.page === "saved" || state.q.trim()) await A.loadFeed("classic");
     if (token !== state.renderToken) return;
+    if (state.route.page === "archive" || state.route.page === "saved" || state.q.trim()) await A.loadFeed("archive");
+    if (token !== state.renderToken) return;
     if (state.sources === null && state.api.sources !== false) {
       try { await A.loadSources(); } catch (error) { state.api.sources = error.status === 404 ? false : "error"; }
     }
     if (token !== state.renderToken) return;
-    const view = state.route.page === "classic" ? "classic" : "today";
+    const view = state.route.page === "classic" ? "classic" : state.route.page === "archive" ? "archive" : "today";
     const rendered = state.investigate ? investigatePage() : feedPage(view);
     const groups = new Map();
     rendered.forEach(({ feed, entry }) => {

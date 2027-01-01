@@ -35,7 +35,7 @@
     { id: "tools", label: "开源工具" },
     { id: "frontier", label: "前沿线索" },
   ];
-  const PAGES = ["today", "saved", "classic", "sources"];
+  const PAGES = ["today", "archive", "saved", "classic", "sources"];
   const VISIBLE_STAGES = { main: 1, explore: 1, classic: 1 };
   const GRADE_KEYS = new Set(GRADES);
 
@@ -375,7 +375,7 @@
 
   const I18N = {
     zh: {
-      navToday: "今日精选", navSaved: "我的收藏", navClassic: "经典回顾", navSources: "信源库",
+      navToday: "今日精选", navArchive: "历史档案", navSaved: "我的收藏", navClassic: "经典回顾", navSources: "信源库",
       search: "搜索情报", searchAll: "搜索全部情报", settings: "设置",
       searchResults: "搜索结果", investigation: "临时调查", items: "条情报", localOnly: "仅检索已加载记录",
       lastUpdate: "最后成功更新", noUpdate: "尚无成功更新", sample: "模拟数据", sampleNote: "样本模式：当前数据来自内置样本，不代表真实采集结果。",
@@ -391,6 +391,7 @@
       filtered: "已筛选：{labels}", backToday: "返回今日精选", browseTopic: "专题内浏览", eventGroup: "事件 {id} · {count} 条",
       rate: "评价", pending: "等待补充", lead: "线索（未核实）", legend: "A 非常有价值　B 比较有用　C 一般　D 不感兴趣　E 完全无价值。再次选择同一等级即可撤销。",
       emptySavedTitle: "还没有收藏", emptySavedBody: "点情报旁的书签，稍后就能在这里找到它。",
+      emptyArchiveTitle: "历史档案为空", emptyArchiveBody: "完成抓取后，所有存入本地数据库的情报都会按时间保留在这里。",
       emptySearchTitle: "没有找到匹配的情报", emptySearchBody: "换个关键词，或检查已启用的信源。", backHome: "回到首页",
       firstTitle: "生成第一份情报", firstBody: "还没有任何采集结果。可用内置信源起步，或先调整关注方向。", firstAction: "生成第一份情报", adjust: "调整关注方向",
       emptyTodayTitle: "今天还没有可展示的内容", emptyTodayBody: "首页空位允许留空，不用低分内容填充。可以稍后刷新。",
@@ -420,7 +421,7 @@
       page: "页", name: "名称",
     },
     en: {
-      navToday: "Today", navSaved: "Saved", navClassic: "Classics", navSources: "Sources",
+      navToday: "Today", navArchive: "Archive", navSaved: "Saved", navClassic: "Classics", navSources: "Sources",
       search: "Search items", searchAll: "Search all loaded items", settings: "Settings",
       searchResults: "Search results", investigation: "Investigation", items: "items", localOnly: "Loaded records only",
       lastUpdate: "Last successful update", noUpdate: "No successful update yet", sample: "Sample data", sampleNote: "Sample mode: built-in samples, not real collection results.",
@@ -436,6 +437,7 @@
       filtered: "Filtered: {labels}", backToday: "Back to Today", browseTopic: "Browsing topic", eventGroup: "Event {id} · {count}",
       rate: "Rate", pending: "Pending", lead: "Lead (unverified)", legend: "A Very valuable　B Useful　C Neutral　D Not interested　E Worthless. Select the same grade again to undo.",
       emptySavedTitle: "No saved items yet", emptySavedBody: "Use the bookmark next to an item to find it here later.",
+      emptyArchiveTitle: "Archive is empty", emptyArchiveBody: "Items saved in your local SQLite database will appear here after your first run.",
       emptySearchTitle: "No matching items", emptySearchBody: "Try another keyword or check enabled sources.", backHome: "Back to Today",
       firstTitle: "Generate your first briefing", firstBody: "Nothing has been collected yet. Start with the built-in sources or adjust your interests.", firstAction: "Generate first briefing", adjust: "Adjust interests",
       emptyTodayTitle: "Nothing to show today", emptyTodayBody: "Slots may stay empty; low-scoring items are not used as filler. Refresh later.",

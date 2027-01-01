@@ -621,13 +621,64 @@ class RadarDatabase:
         )
 
     def get_feed(self, run_id: str | None = None, *, view: str = "today") -> dict[str, Any]:
-        if view not in {"today", "classic"}:
-            raise ValueError("feed.view 仅允许 today/classic")
+        if view not in {"today", "classic", "archive"}:
+            raise ValueError("feed.view 仅允许 today/classic/archive")
         if run_id is None:
             row = self._connection.execute(
                 "SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1"
             ).fetchone()
             run_id = row["run_id"] if row else ""
+        if view == "archive":
+            rows = self._connection.execute(
+                """
+                SELECT item_id
+                FROM items
+                ORDER BY COALESCE(NULLIF(published_at, ''), collected_at) DESC, item_id ASC
+                LIMIT 300
+                """
+            ).fetchall()
+            records = []
+            for row in rows:
+                item_id = row["item_id"]
+                item = self.get_item(item_id)
+                if item is None:
+                    continue
+                cand_row = self._connection.execute(
+                    """
+                    SELECT payload_json FROM candidates
+                    WHERE item_id = ?
+                    ORDER BY candidate_id DESC
+                    LIMIT 1
+                    """,
+                    (item_id,),
+                ).fetchone()
+                if cand_row is not None:
+                    candidate_dict = _payload(cand_row)
+                    if candidate_dict.get("stage") == "rejected":
+                        continue
+                    if candidate_dict.get("stage") not in {"main", "explore", "classic"}:
+                        candidate_dict = {**candidate_dict, "stage": "main"}
+                else:
+                    candidate_dict = {
+                        "run_id": run_id or "archive",
+                        "item_id": item_id,
+                        "stage": "main",
+                        "reason": item.summary or item.title,
+                        "why": item.summary or item.title,
+                    }
+                analysis = self.get_analysis(item_id)
+                records.append(
+                    {
+                        "item": item.to_dict(),
+                        "analysis": analysis.to_dict() if analysis else None,
+                        "candidate": candidate_dict,
+                    }
+                )
+            return {
+                "run_id": run_id or "archive",
+                "items": records,
+                "failures": [],
+            }
         if not run_id:
             return {"run_id": "", "items": [], "failures": []}
         stages = {"classic"} if view == "classic" else {"main", "explore"}

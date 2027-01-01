@@ -191,8 +191,19 @@
   function keyOf(feed, entry) { return Core.feedbackKey(feed.run_id, entry.item.item_id); }
 
   function allLoadedEntries() {
-    return ["today", "classic"].map((view) => state.feeds.get(view)).filter(Boolean)
-      .flatMap((feed) => feed.items.map((entry) => ({ feed, entry })));
+    const seen = new Set();
+    const result = [];
+    ["today", "classic", "archive"].forEach((view) => {
+      const feed = state.feeds.get(view);
+      if (!feed) return;
+      feed.items.forEach((entry) => {
+        const id = entry.item.item_id;
+        if (seen.has(id)) return;
+        seen.add(id);
+        result.push({ feed, entry });
+      });
+    });
+    return result;
   }
 
   function findEntry(key) {

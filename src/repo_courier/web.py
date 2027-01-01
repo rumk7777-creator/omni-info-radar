@@ -598,6 +598,10 @@ app = create_app()
 
 
 def main() -> None:
+    import sys
+    import threading
+    import webbrowser
+
     from .env_loader import load_dotenv
 
     load_dotenv()
@@ -607,9 +611,18 @@ def main() -> None:
         import uvicorn
     except ImportError as exc:  # pragma: no cover
         raise RuntimeError("请先安装 Web 依赖: pip install 'repo-courier[web]'") from exc
+    port = int(os.getenv("PORT", "8000"))
+    open_browser = "--open" in sys.argv[1:] or os.getenv("RADAR_OPEN_BROWSER", "").strip() in {
+        "1",
+        "true",
+        "yes",
+    }
+    if open_browser:
+        url = urlunsplit(("http", f"127.0.0.1:{port}", "/", "", ""))
+        threading.Timer(1.5, lambda: webbrowser.open(url)).start()
     uvicorn.run(
         app,
         host="0.0.0.0",
-        port=int(os.getenv("PORT", "8000")),
+        port=port,
         proxy_headers=True,
     )
