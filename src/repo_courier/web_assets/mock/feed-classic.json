@@ -1,0 +1,67 @@
+{
+  "run_id": "mock-run",
+  "simulated": true,
+  "items": [
+    {
+      "item": {
+        "item_id": "classic",
+        "source_platform": "example",
+        "source_id": "mock-classic",
+        "source_name": "模拟来源",
+        "collector": "mock",
+        "author": "模拟作者",
+        "author_id": "classic",
+        "title": "经典方法 · 用固定样本比较不同提示词",
+        "url": "https://example.invalid/classic",
+        "external_url": "",
+        "content": "经典方法 · 用固定样本比较不同提示词",
+        "summary": "",
+        "content_type": "post",
+        "content_status": "full",
+        "published_at": null,
+        "collected_at": "2027-01-01T08:00:00+08:00",
+        "metadata": {},
+        "raw": {}
+      },
+      "analysis": {
+        "item_id": "classic",
+        "topics": [
+          "AI 协作"
+        ],
+        "kind": "post",
+        "claim": "经典方法 · 用固定样本比较不同提示词",
+        "evidence": [
+          {
+            "url": "https://example.invalid/classic",
+            "locator": "模拟文本",
+            "basis": "firsthand"
+          }
+        ],
+        "unknowns": [],
+        "analysis_status": "ok"
+      },
+      "candidate": {
+        "run_id": "mock-run",
+        "item_id": "classic",
+        "need_id": "ai-practice",
+        "score_version": "radar.v1",
+        "event_id": "classic",
+        "stage": "classic",
+        "reason": "保留长期有效的比较方法",
+        "score": 78.33,
+        "why": "保留长期有效的比较方法"
+      }
+    }
+  ],
+  "failures": [
+    {
+      "run_id": "mock-run",
+      "source_id": "x-public",
+      "collector": "mock",
+      "capability": "search",
+      "status": "error",
+      "reason": "timeout",
+      "count": 0
+    }
+  ]
+}

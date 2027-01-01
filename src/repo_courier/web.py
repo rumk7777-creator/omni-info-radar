@@ -19,10 +19,13 @@ from pydantic import BaseModel, Field, SecretStr, field_validator
 
 from .config import AppConfig, ReportConfig, load_config
 from .runner import run
+from .web_service import create_radar_router
 
 logger = logging.getLogger(__name__)
 
 ASSET_DIR = Path(__file__).with_name("web_assets")
+# Radar V1 本地接口（/api/radar/v1）：mock=挂载模拟样本实现，off=不挂载（前端回退到静态样本）。
+RADAR_API_MODES = ("mock", "off")
 DEFAULT_AI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_AI_ENDPOINT = f"{DEFAULT_AI_BASE_URL}/chat/completions"
 OFFICIAL_AI_BASE_URLS = (
@@ -474,6 +477,13 @@ async def stream_preview_events(
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
+def radar_api_mode() -> str:
+    mode = os.getenv("RADAR_API_MODE", "mock").strip().lower() or "mock"
+    if mode not in RADAR_API_MODES:
+        raise ValueError(f"RADAR_API_MODE 仅支持 {' / '.join(RADAR_API_MODES)}")
+    return mode
+
+
 def create_app() -> FastAPI:
     application = FastAPI(
         title="RepoCourier Web",
@@ -492,6 +502,9 @@ def create_app() -> FastAPI:
         10, int(os.getenv("REPO_COURIER_WEB_CHANNEL_TIMEOUT_SECONDS", "60"))
     )
     application.mount("/assets", StaticFiles(directory=ASSET_DIR), name="assets")
+    # 公共路由的最终注册由 INT-02 收口；这里只挂载 web_service 的独立 router，便于整体替换。
+    if radar_api_mode() == "mock":
+        application.include_router(create_radar_router())
 
     @application.exception_handler(RequestValidationError)
     async def validation_error_handler(
@@ -527,6 +540,10 @@ def create_app() -> FastAPI:
     @application.get("/", include_in_schema=False)
     async def index() -> FileResponse:
         return FileResponse(ASSET_DIR / "index.html")
+
+    @application.get("/radar", include_in_schema=False)
+    async def radar() -> FileResponse:
+        return FileResponse(ASSET_DIR / "radar.html")
 
     @application.get("/health")
     async def health() -> dict[str, str]:

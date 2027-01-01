@@ -1,0 +1,323 @@
+{
+  "run_id": "mock-run",
+  "simulated": true,
+  "items": [
+    {
+      "item": {
+        "item_id": "repo11",
+        "source_platform": "github",
+        "source_id": "mock-repo11",
+        "source_name": "模拟来源",
+        "collector": "mock",
+        "author": "模拟作者",
+        "author_id": "repo11",
+        "title": "模拟仓库 · 提示词输出对照",
+        "url": "https://example.invalid/repo11",
+        "external_url": "",
+        "content": "模拟仓库 · 提示词输出对照",
+        "summary": "",
+        "content_type": "repo",
+        "content_status": "full",
+        "published_at": null,
+        "collected_at": "2027-01-01T08:00:00+08:00",
+        "metadata": {
+          "stars": 11
+        },
+        "raw": {}
+      },
+      "analysis": {
+        "item_id": "repo11",
+        "topics": [
+          "AI 协作"
+        ],
+        "kind": "repo",
+        "claim": "模拟仓库 · 提示词输出对照",
+        "evidence": [
+          {
+            "url": "https://example.invalid/repo11",
+            "locator": "模拟文本",
+            "basis": "firsthand"
+          }
+        ],
+        "unknowns": [],
+        "analysis_status": "ok"
+      },
+      "candidate": {
+        "run_id": "mock-run",
+        "item_id": "repo11",
+        "need_id": "ai-practice",
+        "score_version": "radar.v1",
+        "event_id": "repo11",
+        "stage": "main",
+        "reason": "可查看两份提示词输出的差异",
+        "score": 78.33,
+        "why": "可查看两份提示词输出的差异"
+      }
+    },
+    {
+      "item": {
+        "item_id": "repo20k",
+        "source_platform": "github",
+        "source_id": "mock-repo20k",
+        "source_name": "模拟来源",
+        "collector": "mock",
+        "author": "模拟作者",
+        "author_id": "repo20k",
+        "title": "模拟仓库 · 提示词输出对照",
+        "url": "https://example.invalid/repo20k",
+        "external_url": "",
+        "content": "模拟仓库 · 提示词输出对照",
+        "summary": "",
+        "content_type": "repo",
+        "content_status": "full",
+        "published_at": null,
+        "collected_at": "2027-01-01T08:00:00+08:00",
+        "metadata": {
+          "stars": 20000
+        },
+        "raw": {}
+      },
+      "analysis": {
+        "item_id": "repo20k",
+        "topics": [
+          "AI 协作"
+        ],
+        "kind": "repo",
+        "claim": "模拟仓库 · 提示词输出对照",
+        "evidence": [
+          {
+            "url": "https://example.invalid/repo20k",
+            "locator": "模拟文本",
+            "basis": "firsthand"
+          }
+        ],
+        "unknowns": [],
+        "analysis_status": "ok"
+      },
+      "candidate": {
+        "run_id": "mock-run",
+        "item_id": "repo20k",
+        "need_id": "ai-practice",
+        "score_version": "radar.v1",
+        "event_id": "repo20k",
+        "stage": "main",
+        "reason": "可查看两份提示词输出的差异",
+        "score": 78.33,
+        "why": "可查看两份提示词输出的差异"
+      }
+    },
+    {
+      "item": {
+        "item_id": "official",
+        "source_platform": "example",
+        "source_id": "mock-official",
+        "source_name": "模拟来源",
+        "collector": "mock",
+        "author": "模拟作者",
+        "author_id": "official",
+        "title": "官方宣布上线批量对照模式",
+        "url": "https://example.invalid/official",
+        "external_url": "",
+        "content": "官方宣布上线批量对照模式",
+        "summary": "",
+        "content_type": "release",
+        "content_status": "full",
+        "published_at": null,
+        "collected_at": "2027-01-01T08:00:00+08:00",
+        "metadata": {},
+        "raw": {}
+      },
+      "analysis": {
+        "item_id": "official",
+        "topics": [
+          "AI 协作"
+        ],
+        "kind": "release",
+        "claim": "官方宣布上线批量对照模式",
+        "evidence": [
+          {
+            "url": "https://example.invalid/official",
+            "locator": "模拟文本",
+            "basis": "official"
+          }
+        ],
+        "unknowns": [],
+        "analysis_status": "ok"
+      },
+      "candidate": {
+        "run_id": "mock-run",
+        "item_id": "official",
+        "need_id": "ai-practice",
+        "score_version": "radar.v1",
+        "event_id": "launch",
+        "stage": "main",
+        "reason": "官方首次宣布，使用效果尚待复核",
+        "score": 78.33,
+        "why": "官方首次宣布，使用效果尚待复核"
+      }
+    },
+    {
+      "item": {
+        "item_id": "counter",
+        "source_platform": "example",
+        "source_id": "mock-counter",
+        "source_name": "模拟来源",
+        "collector": "mock",
+        "author": "模拟作者",
+        "author_id": "counter",
+        "title": "独立测试时发现批量模式漏掉最后一条输入",
+        "url": "https://example.invalid/counter",
+        "external_url": "",
+        "content": "独立测试时发现批量模式漏掉最后一条输入",
+        "summary": "",
+        "content_type": "post",
+        "content_status": "full",
+        "published_at": null,
+        "collected_at": "2027-01-01T08:00:00+08:00",
+        "metadata": {},
+        "raw": {}
+      },
+      "analysis": {
+        "item_id": "counter",
+        "topics": [
+          "AI 协作"
+        ],
+        "kind": "post",
+        "claim": "独立测试时发现批量模式漏掉最后一条输入",
+        "evidence": [
+          {
+            "url": "https://example.invalid/counter",
+            "locator": "模拟文本",
+            "basis": "independent"
+          }
+        ],
+        "unknowns": [],
+        "analysis_status": "ok"
+      },
+      "candidate": {
+        "run_id": "mock-run",
+        "item_id": "counter",
+        "need_id": "ai-practice",
+        "score_version": "radar.v1",
+        "event_id": "launch",
+        "stage": "main",
+        "reason": "与发布说明同组，保留独立反例",
+        "score": 78.33,
+        "why": "与发布说明同组，保留独立反例"
+      }
+    },
+    {
+      "item": {
+        "item_id": "short",
+        "source_platform": "example",
+        "source_id": "mock-short",
+        "source_name": "模拟来源",
+        "collector": "mock",
+        "author": "模拟作者",
+        "author_id": "short",
+        "title": "把三份回答匿名互换顺序再评审，发现两次选择相反",
+        "url": "https://example.invalid/short",
+        "external_url": "",
+        "content": "把三份回答匿名互换顺序再评审，发现两次选择相反",
+        "summary": "",
+        "content_type": "post",
+        "content_status": "full",
+        "published_at": null,
+        "collected_at": "2027-01-01T08:00:00+08:00",
+        "metadata": {},
+        "raw": {}
+      },
+      "analysis": {
+        "item_id": "short",
+        "topics": [
+          "AI 协作"
+        ],
+        "kind": "post",
+        "claim": "把三份回答匿名互换顺序再评审，发现两次选择相反",
+        "evidence": [
+          {
+            "url": "https://example.invalid/short",
+            "locator": "模拟文本",
+            "basis": "firsthand"
+          }
+        ],
+        "unknowns": [],
+        "analysis_status": "ok"
+      },
+      "candidate": {
+        "run_id": "mock-run",
+        "item_id": "short",
+        "need_id": "ai-practice",
+        "score_version": "radar.v1",
+        "event_id": "short",
+        "stage": "main",
+        "reason": "完整短帖有操作和结果",
+        "score": 78.33,
+        "why": "完整短帖有操作和结果"
+      }
+    },
+    {
+      "item": {
+        "item_id": "early",
+        "source_platform": "example",
+        "source_id": "mock-early",
+        "source_name": "模拟来源",
+        "collector": "mock",
+        "author": "模拟作者",
+        "author_id": "early",
+        "title": "作者自述正在小范围测试新模式",
+        "url": "https://example.invalid/early",
+        "external_url": "",
+        "content": "作者自述正在小范围测试新模式",
+        "summary": "",
+        "content_type": "post",
+        "content_status": "full",
+        "published_at": null,
+        "collected_at": "2027-01-01T08:00:00+08:00",
+        "metadata": {},
+        "raw": {}
+      },
+      "analysis": {
+        "item_id": "early",
+        "topics": [
+          "AI 协作"
+        ],
+        "kind": "post",
+        "claim": "作者自述正在小范围测试新模式",
+        "evidence": [
+          {
+            "url": "https://example.invalid/early",
+            "locator": "模拟文本",
+            "basis": "unverified"
+          }
+        ],
+        "unknowns": [
+          "存在原始线索，未独立证实"
+        ],
+        "analysis_status": "ok"
+      },
+      "candidate": {
+        "run_id": "mock-run",
+        "item_id": "early",
+        "need_id": "ai-practice",
+        "score_version": "radar.v1",
+        "event_id": "early",
+        "stage": "explore",
+        "reason": "存在原始线索，未独立证实",
+        "score": 78.33,
+        "why": "存在原始线索，未独立证实"
+      }
+    }
+  ],
+  "failures": [
+    {
+      "run_id": "mock-run",
+      "source_id": "x-public",
+      "collector": "mock",
+      "capability": "search",
+      "status": "error",
+      "reason": "timeout",
+      "count": 0
+    }
+  ]
+}
