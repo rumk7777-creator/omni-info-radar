@@ -284,7 +284,8 @@ def _load_recent_feedback_records(db: RadarDatabase) -> list[FeedbackRecord]:
         SELECT f.grade, f.saved, f.updated_at, i.item_id,
                u.payload_json AS item_json,
                (SELECT a.payload_json FROM analyses a
-                WHERE a.item_id = i.item_id ORDER BY a.analyzed_at DESC LIMIT 1) AS analysis_json,
+                WHERE a.item_id = i.item_id
+                ORDER BY a.analyzed_at DESC, a.rowid DESC LIMIT 1) AS analysis_json,
                (SELECT c.event_id FROM candidates c
                 WHERE c.run_id = i.run_id AND c.item_id = i.item_id LIMIT 1) AS event_id
         FROM feedback f
@@ -417,7 +418,7 @@ def _load_cached_analyses(
         WHERE a.item_id IN ({placeholders})
           {status_clause}
           {model_clause}
-        ORDER BY a.analyzed_at DESC
+        ORDER BY a.analyzed_at DESC, a.rowid DESC
         """,
         params,
     ).fetchall()
@@ -910,7 +911,7 @@ def rerank_from_db(
 
     # 1) 召回最近一次 run 的非移除信源条目，保证偏好变更立即作用于当前榜单
     latest_run = db._connection.execute(
-        "SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1"
+        "SELECT run_id FROM runs ORDER BY started_at DESC, rowid DESC LIMIT 1"
     ).fetchone()
     if latest_run is not None:
         for cand in db.list_candidates(str(latest_run["run_id"])):

@@ -336,7 +336,7 @@ class RadarDatabase:
         if all(value is None for value in versions):
             row = self._connection.execute(
                 "SELECT payload_json FROM analyses WHERE item_id = ? "
-                "ORDER BY analyzed_at DESC LIMIT 1",
+                "ORDER BY analyzed_at DESC, rowid DESC LIMIT 1",
                 (item_id,),
             ).fetchone()
         elif any(value is None for value in versions):
@@ -935,7 +935,7 @@ class RadarDatabase:
             raise ValueError("feed.view 仅允许 today/classic/archive")
         if run_id is None:
             row = self._connection.execute(
-                "SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1"
+                "SELECT run_id FROM runs ORDER BY started_at DESC, rowid DESC LIMIT 1"
             ).fetchone()
             run_id = row["run_id"] if row else ""
         if view == "archive":
