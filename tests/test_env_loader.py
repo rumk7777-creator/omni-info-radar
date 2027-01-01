@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from repo_courier.env_loader import load_dotenv, parse_dotenv
-from repo_courier.radar_runner import _resolve_today_limit
+from repo_courier.radar_runner import _resolve_today_limit, build_model_client_from_env
 
 
 def test_parse_dotenv_handles_comments_quotes_export_and_inline_comments() -> None:
@@ -47,3 +47,21 @@ def test_load_dotenv_handles_bom_and_respects_existing_env(tmp_path: Path, monke
 
 def test_load_dotenv_missing_file_returns_empty(tmp_path: Path) -> None:
     assert load_dotenv(tmp_path / "does_not_exist.env") == {}
+
+
+def test_build_model_client_from_env_normalizes_endpoint(monkeypatch) -> None:
+    monkeypatch.setenv("REPO_LLM_API_KEY", "sk-test")
+    monkeypatch.setenv("REPO_LLM_MODEL", "deepseek-chat")
+    monkeypatch.setenv("REPO_LLM_BASE_URL", "https://api.deepseek.com/v1")
+
+    client, model = build_model_client_from_env()
+    assert client is not None
+    assert model == "deepseek-chat"
+    assert client._config.base_url == "https://api.deepseek.com/v1/chat/completions"
+    client.close()
+
+    monkeypatch.setenv("REPO_LLM_BASE_URL", "https://api.deepseek.com/v1/chat/completions")
+    client2, _ = build_model_client_from_env()
+    assert client2 is not None
+    assert client2._config.base_url == "https://api.deepseek.com/v1/chat/completions"
+    client2.close()

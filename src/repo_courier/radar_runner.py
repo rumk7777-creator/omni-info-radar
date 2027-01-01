@@ -132,6 +132,15 @@ def load_radar_sources(path: str | Path | None = None) -> list[Source]:
     return [Source.from_dict(row) for row in rows if isinstance(row, dict)]
 
 
+def _normalize_chat_completions_url(base_url: str) -> str:
+    cleaned = base_url.strip().rstrip("/")
+    if not cleaned:
+        return "https://api.openai.com/v1/chat/completions"
+    if cleaned.endswith("/chat/completions"):
+        return cleaned
+    return f"{cleaned}/chat/completions"
+
+
 def build_model_client_from_env() -> tuple[ModelClient | None, str]:
     api_key = (
         os.getenv("REPO_LLM_API_KEY")
@@ -147,21 +156,20 @@ def build_model_client_from_env() -> tuple[ModelClient | None, str]:
     ).strip()
     if not api_key or not model:
         return None, ""
-    base_url = (
+    raw_base_url = (
         os.getenv("REPO_LLM_BASE_URL")
         or os.getenv("OPENAI_BASE_URL")
         or os.getenv("AI_BASE_URL")
-        or "https://api.openai.com/v1"
-    ).strip()
+        or "https://api.openai.com/v1/chat/completions"
+    )
     cfg = RepoLlmConfig(
         enabled=True,
-        base_url=base_url,
+        base_url=_normalize_chat_completions_url(raw_base_url),
         api_key=api_key,
         model=model,
-        timeout_seconds=30,
-        max_retries=1,
+        timeout_seconds=60.0,
     )
-    return ModelClient(cfg), model
+    return ModelClient(cfg, max_retries=1), model
 
 
 def rule_fallback_dimensions(item: UnifiedItem) -> dict[str, int]:
