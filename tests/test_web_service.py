@@ -175,25 +175,29 @@ def test_preview_routes_do_not_touch_radar_state(state_path) -> None:
     app = web.create_app()
 
     assert request(app, "GET", "/").status_code == 200
+    assert request(app, "GET", "/preview").status_code == 200
     assert request(app, "GET", "/health").json() == {"status": "ok"}
     assert request(app, "GET", "/api/options").status_code == 200
 
     assert not state_path.exists()
-    assert "今日精选" in request(app, "GET", "/").text
+    preview = request(app, "GET", "/preview").text
+    assert "今日精选" in preview
+    assert 'href="/"' in preview
 
 
-def test_radar_mode_off_keeps_page_and_static_samples(monkeypatch) -> None:
+def test_radar_mode_off_keeps_page_and_reports_disconnected(monkeypatch) -> None:
+    """接口未挂载：API 404、页面可用；阅读页不得内置静态样本回退。"""
     monkeypatch.setenv("RADAR_API_MODE", "off")
     monkeypatch.setenv("RADAR_WEB_STATE_PATH", "none")
     app = web.create_app()
 
     assert request(app, "GET", "/api/radar/v1/feed?view=today").status_code == 404
-    page = request(app, "GET", "/radar")
+    page = request(app, "GET", "/")
     assert page.status_code == 200
-    assert "/assets/radar.js" in page.text
-    static = request(app, "GET", "/assets/mock/feed-today.json")
-    assert static.status_code == 200
-    assert static.json()["simulated"] is True
+    assert "/assets/mock/" not in page.text
+    for asset in ("radar.js",):
+        assert request(app, "GET", f"/assets/{asset}").status_code == 404
+    assert request(app, "GET", "/assets/mock/feed-today.json").status_code == 200
 
 
 def test_unknown_radar_mode_is_rejected(monkeypatch) -> None:
@@ -315,19 +319,69 @@ def test_investigate_filters_by_topic_and_validates_request(state_path, monkeypa
 
 def test_radar_page_serves_required_assets(state_path) -> None:
     app = web.create_app()
-    page = request(app, "GET", "/radar")
+    page = request(app, "GET", "/")
+    alias = request(app, "GET", "/radar")
 
     assert page.status_code == 200
+    assert alias.status_code == 200
+    assert alias.text == page.text
     markers = (
         "/assets/radar.css",
         "/assets/radar-core.js",
-        "/assets/radar.js",
-        'id="feed-list"',
-        'id="mode-banner"',
+        "/assets/radar-art.js",
+        "/assets/radar-api.js",
+        "/assets/radar-views.js",
+        "/assets/radar-dialogs.js",
+        'id="app"',
+        'id="dialog"',
     )
     for marker in markers:
         assert marker in page.text
+    # CSP 禁止内联脚本/样式/事件
     assert "style=" not in page.text
     assert "onclick" not in page.text
-    for asset in ("radar.css", "radar-core.js", "radar.js"):
-        assert request(app, "GET", f"/assets/{asset}").status_code == 200
+    assert "<script>" not in page.text.replace("<script src=", "")
+    assets = ("radar.css", "radar-core.js", "radar-art.js", "radar-api.js", "radar-views.js")
+    for asset in assets + ("radar-dialogs.js",):
+        served = request(app, "GET", f"/assets/{asset}")
+        assert served.status_code == 200
+        assert "no-store" in served.headers["cache-control"]
+
+
+def test_preferences_are_validated_and_persisted(state_path) -> None:
+    app = web.create_app()
+    assert request(app, "GET", "/api/radar/v1/preferences").json() | {"updated_at": None} == {
+        "interests": [],
+        "exclusions": [],
+        "compact": False,
+        "updated_at": None,
+        "simulated": True,
+    }
+    assert request(app, "PUT", "/api/radar/v1/preferences", json={}).status_code == 400
+
+    saved = request(
+        app,
+        "PUT",
+        "/api/radar/v1/preferences",
+        json={
+            "interests": [" AI 协作 ", "提示词", "ai 协作", ""],
+            "exclusions": ["广告"],
+            "compact": True,
+        },
+    )
+    assert saved.status_code == 200
+    # 去空白、去空项、大小写不敏感去重（与原 PreviewRequest.clean_interests 规则一致）
+    assert saved.json()["interests"] == ["AI 协作", "提示词"]
+    assert saved.json()["exclusions"] == ["广告"]
+    assert saved.json()["compact"] is True
+    assert saved.json()["updated_at"]
+
+    # 只改显式给出的字段
+    partial = request(app, "PUT", "/api/radar/v1/preferences", json={"compact": False})
+    assert partial.json()["interests"] == ["AI 协作", "提示词"]
+    assert partial.json()["compact"] is False
+
+    restarted = web.create_app()
+    after = request(restarted, "GET", "/api/radar/v1/preferences").json()
+    assert after["exclusions"] == ["广告"]
+    assert after["compact"] is False

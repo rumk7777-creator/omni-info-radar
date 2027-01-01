@@ -544,11 +544,17 @@ def create_app() -> FastAPI:
 
     @application.get("/", include_in_schema=False)
     async def index() -> FileResponse:
+        # WEB-03：根入口为阅读页；旧"七个技术频道"配置页迁到 /preview（预览接口与行为不变）。
         return FileResponse(ASSET_DIR / "index.html")
 
     @application.get("/radar", include_in_schema=False)
     async def radar() -> FileResponse:
-        return FileResponse(ASSET_DIR / "radar.html")
+        # WEB-02 遗留入口，保持可用并指向同一阅读页。
+        return FileResponse(ASSET_DIR / "index.html")
+
+    @application.get("/preview", include_in_schema=False)
+    async def preview_page() -> FileResponse:
+        return FileResponse(ASSET_DIR / "preview.html")
 
     @application.get("/health")
     async def health() -> dict[str, str]:
