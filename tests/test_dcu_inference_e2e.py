@@ -116,6 +116,8 @@ class _RecordingModelClient:
             return LlmResult(
                 data=data,
                 raw_text=json.dumps(data, ensure_ascii=False),
+                model="cloud-deep-model",
+                provider="test",
                 request_tokens=400,
                 response_tokens=180,
             )
@@ -144,6 +146,8 @@ class _RecordingModelClient:
                 },
             },
             raw_text="{}",
+            model="cloud-deep-model",
+            provider="test",
             request_tokens=700,
             response_tokens=260,
         )
@@ -156,7 +160,7 @@ def test_export_public_candidates_stratified_and_sanitized(tmp_path: Path) -> No
     db_path = tmp_path / "radar.db"
     with RadarDatabase(db_path) as db:
         db.save_preferences(
-            {"interests": ["秘密个人偏好"], "exclusions": ["机密词"], "compact": True}
+            interests=["秘密个人偏好"], exclusions=["机密词"], compact=True
         )
         statuses = ("full", "summary", "meta", "title_only")
         sources = ("official-openai", "blog-simonw", "github-ai-agents", "v2ex-hot")
