@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -9,6 +10,8 @@ from urllib.parse import urldefrag, urlsplit, urlunsplit
 
 import tiktoken
 import yaml
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -274,6 +277,7 @@ def _rss_sources(
     if not isinstance(raw_sources, list):
         raise ValueError(f"配置 rss.channels.{channel_id}.sources 必须是数组")
     sources: list[RssSourceConfig] = []
+    seen_ids: set[str] = set()
     for index, raw in enumerate(raw_sources):
         if not isinstance(raw, dict):
             raise ValueError(f"配置 rss.channels.{channel_id}.sources[{index}] 必须是对象")
@@ -284,8 +288,22 @@ def _rss_sources(
             raise ValueError(
                 f"配置 rss.channels.{channel_id}.sources[{index}] 必须包含 id、name、url"
             )
+        if source_id in seen_ids:
+            raise ValueError(
+                f"配置 rss.channels.{channel_id}.sources 包含重复 source_id: {source_id}"
+            )
+        seen_ids.add(source_id)
+        if urlsplit(url).scheme.lower() not in {"http", "https"}:
+            raise ValueError(
+                f"配置 rss.channels.{channel_id}.sources[{index}] 的 url 仅支持 http/https: {url}"
+            )
         normalized = _normalized_url(url)
         if normalized in seen_urls:
+            logger.warning(
+                "配置 rss.channels.%s.sources 存在重复 URL，跳过并保留首次出现的源: %s",
+                channel_id,
+                url,
+            )
             continue
         seen_urls.add(normalized)
         sources.append(RssSourceConfig(source_id, name, url))

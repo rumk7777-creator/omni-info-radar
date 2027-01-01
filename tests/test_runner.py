@@ -183,3 +183,34 @@ def test_explicit_wechat_channel_runs_without_rss_or_github(tmp_path, monkeypatc
     assert seen == [(True, date(2026, 7, 17))]
     assert list(result.rss_channels) == ["wechat"]
     assert result.ran_github is False
+
+
+def test_github_failure_isolated_and_report_still_written(tmp_path, monkeypatch) -> None:
+    def failing_fetch(self):
+        raise RuntimeError("trending unavailable")
+
+    monkeypatch.setattr(TrendingClient, "fetch", failing_fetch)
+    seen = []
+
+    def fake_rss_run(self, profile, window):
+        seen.append(self.channel.channel_id)
+        return ChannelRun(self.channel.channel_id, self.channel.title, [], 0, 0)
+
+    monkeypatch.setattr(RssPipeline, "run", fake_rss_run)
+    config = AppConfig(
+        rss=_rss_config(),
+        report=ReportConfig(
+            output_dir=str(tmp_path / "reports"), data_dir=str(tmp_path / "history")
+        ),
+        push=PushConfig(enabled=False),
+    )
+
+    result = run(config, dry_run=True)
+
+    assert "trending unavailable" in result.github_error
+    assert result.repositories == []
+    assert result.scanned_count == 0
+    assert result.history_path is None
+    assert seen == ["news", "academic"]
+    assert result.report_paths["json"].exists()
+    assert result.report_paths["markdown"].exists()

@@ -1,8 +1,11 @@
+import logging
+from pathlib import Path
+
 import pytest
 
 from repo_courier.config import load_config
 
-CONFIG_PATH = __file__.replace("tests/test_config.py", "config/config.yaml")
+CONFIG_PATH = str(Path(__file__).resolve().parents[1] / "config" / "config.yaml")
 
 
 def test_default_config_loads_five_unique_rss_channels() -> None:
@@ -27,7 +30,7 @@ def test_default_config_loads_five_unique_rss_channels() -> None:
     assert config.wechat.enabled is True
     assert len(config.wechat.accounts) == 6
     assert config.wechat.content_api_fallback_enabled is False
-    assert config.wechat.verify_ssl is False
+    assert config.wechat.verify_ssl is True
     assert config.wechat.content_max_chars == 5000
 
 
@@ -211,3 +214,67 @@ rss:
     )
 
     assert load_config(config_file).rss.channels["future"].enabled is False
+
+
+def test_duplicate_source_id_in_same_channel_rejected(tmp_path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        """rss:
+  channels:
+    news:
+      title: 科技新闻
+"""
+        "      prompt: repo_courier.prompts.news:build_messages\n"
+        """      sources:
+        - {id: same, name: A, url: https://a.example/feed}
+        - {id: same, name: B, url: https://b.example/feed}
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="source_id"):
+        load_config(config_file)
+
+
+def test_rss_source_url_requires_http_or_https(tmp_path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        """rss:
+  channels:
+    news:
+      title: 科技新闻
+"""
+        "      prompt: repo_courier.prompts.news:build_messages\n"
+        """      sources:
+        - {id: bad, name: A, url: ftp://a.example/feed}
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="http/https"):
+        load_config(config_file)
+
+
+def test_duplicate_rss_urls_warns_and_keeps_first(tmp_path, caplog) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        """rss:
+  channels:
+    news:
+      title: 科技新闻
+"""
+        "      prompt: repo_courier.prompts.news:build_messages\n"
+        """      sources:
+        - {id: first, name: A, url: https://a.example/feed}
+        - {id: second, name: B, url: https://a.example/feed}
+""",
+        encoding="utf-8",
+    )
+
+    with caplog.at_level(logging.WARNING):
+        config = load_config(config_file)
+
+    sources = config.rss.channels["news"].sources
+    assert len(sources) == 1
+    assert sources[0].source_id == "first"
+    assert "重复 URL" in caplog.text

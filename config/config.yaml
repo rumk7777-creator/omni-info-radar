@@ -118,7 +118,7 @@ wechat:
   api_base_url: https://down.mptext.top/api/public/v1
   # 直读微信 HTML 失败后，是否调用 mptext 正文下载 API；免费账号建议保持关闭
   content_api_fallback_enabled: false
-  verify_ssl: false
+  verify_ssl: true
   content_max_chars: 5000
   prompt: repo_courier.prompts.wechat:build_messages
   accounts:

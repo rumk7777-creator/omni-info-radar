@@ -5,6 +5,8 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
 
+import httpx
+
 from .config import AppConfig
 from .feeds import BEIJING, RssPipeline, SearchWindow
 from .github import GitHubClient
@@ -30,6 +32,7 @@ class RunResult:
     history_path: Path | None
     push_results: list[PushResult]
     ran_github: bool
+    github_error: str = ""
 
 
 def run(
@@ -62,19 +65,28 @@ def run(
             if channel_id not in {"github", WECHAT_CHANNEL_ID}
         ]
 
+    github_error = ""
     if run_github:
-        logger.info("正在获取 GitHub Trending")
-        repositories = TrendingClient(config.github).fetch()
-        logger.info("已获取 %d 个项目，正在补充 GitHub 元数据", len(repositories))
-        github = GitHubClient(config.github)
-        github.enrich(repositories)
+        try:
+            logger.info("正在获取 GitHub Trending")
+            repositories = TrendingClient(config.github).fetch()
+            logger.info("已获取 %d 个项目，正在补充 GitHub 元数据", len(repositories))
+            github = GitHubClient(config.github)
+            github.enrich(repositories)
 
-        history = HistoryStore(config.report.data_dir)
-        history.apply_rank_history(repositories, today)
-        picks = Personalizer(config.profile).select(repositories)
-        github.enrich_readmes(picks)
-        Summarizer(config.repo_llm).summarize(picks)
-        history_path = history.save(repositories, today)
+            history = HistoryStore(config.report.data_dir)
+            history.apply_rank_history(repositories, today)
+            picks = Personalizer(config.profile).select(repositories)
+            github.enrich_readmes(picks)
+            Summarizer(config.repo_llm).summarize(picks)
+            history_path = history.save(repositories, today)
+        except (httpx.HTTPError, RuntimeError, ValueError, OSError) as exc:
+            # Keep the rest of the report available when GitHub fails.
+            logger.exception("GitHub 通道运行失败，继续生成其他类别: %s", exc)
+            github_error = str(exc)
+            repositories = []
+            picks = []
+            history_path = None
     else:
         logger.info("GitHub 通道未启用，跳过 GitHub Trending")
 
@@ -140,4 +152,5 @@ def run(
         history_path=history_path,
         push_results=push_results,
         ran_github=run_github,
+        github_error=github_error,
     )
