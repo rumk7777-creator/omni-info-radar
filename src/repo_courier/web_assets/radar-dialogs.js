@@ -50,11 +50,22 @@
       ),
     );
     if (brief) {
+      const briefNodes = String(brief)
+        .split(/\r?\n+/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => {
+          const match = line.match(/^(【[^】]+】)\s*(.*)$/);
+          if (match) {
+            return el("p", { class: "desc" }, el("strong", { text: match[1] + " " }), match[2]);
+          }
+          return el("p", { class: "desc", text: line });
+        });
       body.append(
         div(
           "",
-          el("h3", { text: "大致介绍" }),
-          el("p", { class: "desc", text: brief }),
+          el("h3", { text: "重点导读" }),
+          ...briefNodes,
         ),
       );
     }

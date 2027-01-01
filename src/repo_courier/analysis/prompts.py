@@ -28,13 +28,13 @@ _DIMENSION_KEYS = (
 DEFAULT_PROFILE_TAGS = ("AI 实用玩法", "AI 编程与 Agent", "开源工具", "前沿模型动态")
 
 
-def _public_item_view(item: Mapping[str, Any]) -> dict[str, Any]:
+def _public_item_view(item: Mapping[str, Any], *, max_chars: int = 2000) -> dict[str, Any]:
     """只取公开字段，避免把元数据中的私密内容透传给模型。"""
     raw_content = str(item.get("content", "") or item.get("summary", ""))
     return {
         "item_id": item.get("item_id", ""),
         "title": item.get("title", ""),
-        "content": raw_content[:2000],
+        "content": raw_content[:max_chars],
         "content_type": item.get("content_type", ""),
         "content_status": item.get("content_status", ""),
         "url": item.get("url", ""),
@@ -79,8 +79,9 @@ def build_screen_messages(
         "- kind(取 content_type)\n"
         "- claim(一句直白中文概括：30-60字，说清这个项目/帖子是干什么的、"
         "解决什么问题或给出了什么实用玩法；若材料仅有无信息标题则置空)\n"
-        "- brief(3-4句中文导读：大致介绍核心功能/实用做法/评论区有效方案"
-        "以及适用场景，让读者不用啃英文原文就能看懂)\n"
+        "- brief(中文结构化导读：短文用2-3句讲清核心功能/实用做法与适用场景；"
+        "若原文较长或包含多个要点，请用换行拆成2-4个【模块名】重点介绍，"
+        "如【核心观点】【实测/案例】【关键结论】，禁止只用一句话敷衍带过)\n"
         "- evidence([{url,locator,basis}])\n"
         "- unknowns(字符串数组，记录局限或未知项)\n"
         "- dimensions(六维 0-3 整数，未知为 null：long_term/evidence/novelty/"
@@ -119,13 +120,15 @@ def build_deep_messages(
         "关注主题标签："
         + "、".join(tags)
         + "\n单条材料："
-        + json.dumps(_public_item_view(item), ensure_ascii=False)
+        + json.dumps(_public_item_view(item, max_chars=6000), ensure_ascii=False)
         + "\n输出 JSON 对象：\n"
         "- topics(1-3个简短中文主题词)\n"
         "- kind(取 content_type)\n"
         "- claim(一句直白中文概括：30-60字，一眼看懂这个项目/帖子是干什么的)\n"
-        "- brief(3-5句中文大致介绍：说明核心作用、具体实用玩法或高赞回复里的"
-        "有效解法，以及适合谁用)\n"
+        "- brief(中文重点导读：短文用3-4句说明核心作用、实用玩法或高赞回复里的有效解法；"
+        "针对长文、深度模型评测或长教程，必须用换行拆成3-5个清晰模块重点介绍，"
+        "每段以【模块名】开头，如【核心观点】【实测与案例】【玩法/技术拆解】【关键结论与启发】，"
+        "每个模块2-3句讲透重点，禁止只用一两句话草率带过)\n"
         "- evidence([{url,locator,basis}])\n"
         "- unknowns(局限、前提条件或待核实项)\n"
         "- dimensions("
