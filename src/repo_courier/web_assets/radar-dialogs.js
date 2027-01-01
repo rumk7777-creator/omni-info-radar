@@ -279,11 +279,62 @@
     return holder;
   }
 
+  function metricsPanel() {
+    const holder = div("stack", el("p", { class: "tiny", text: "正在加载运行与反馈统计..." }));
+    const pct = (v) => (typeof v === "number" ? (v * 100).toFixed(1) + "%" : "—");
+    const row = (label, value) => el("tr", {}, el("td", { text: label }), el("td", {}, el("strong", { text: String(value) })));
+    A.request("/metrics").then((data) => {
+      if (!holder.isConnected) return;
+      const latest = data.latest;
+      const fb = data.feedback || {};
+      const runRows = latest ? [
+        ["实际采集数", latest.collected_count ?? 0],
+        ["去重率", pct(latest.dedup_rate)],
+        ["推荐数量（今日+经典）", `${latest.recommended_count ?? 0}（今日 ${latest.today_count ?? 0} / 经典 ${latest.classic_count ?? 0}）`],
+        ["模型 Token / 调用", `${(latest.model_tokens && latest.model_tokens.total_tokens) || 0} tokens（${(latest.model_tokens && latest.model_tokens.model_calls) || 0} 次）`],
+        ["缓存命中率", pct(latest.cache_hit_rate)],
+        ["本轮总耗时", `${latest.duration_seconds ?? 0}s`],
+        ["信源有效产出率", pct(latest.source_effective_yield_rate)],
+        ["无增量重复推荐率", pct(latest.zero_delta_repeat_rate)],
+      ] : [];
+      const fbRows = [
+        ["有效反馈数", fb.effective_feedback_count ?? 0],
+        ["用户正向反馈率（A/B）", pct(fb.positive_feedback_rate)],
+        ["评价覆盖率", `${pct(fb.rating_coverage_rate)}（${fb.rated_item_count ?? 0}/${fb.shown_item_count ?? 0}）`],
+      ];
+      const nodes = [];
+      if (latest) {
+        nodes.push(
+          el("h3", { text: `最近一次运行（共记录 ${data.run_count || 0} 次）` }),
+          el("table", { class: "gap-table" }, el("tbody", {}, runRows.map(([k, v]) => row(k, v))))
+        );
+      } else {
+        nodes.push(el("p", { class: "desc", text: "还没有新版运行统计记录，双击「启动雷达（抓取并打开）.bat」跑完一轮后这里会自动显示。" }));
+      }
+      nodes.push(
+        el("h3", { text: "实时反馈指标" }),
+        el("table", { class: "gap-table" }, el("tbody", {}, fbRows.map(([k, v]) => row(k, v))))
+      );
+      holder.replaceChildren(...nodes);
+    }).catch((error) => {
+      if (!holder.isConnected) return;
+      holder.replaceChildren(el("p", { class: "mini", text: "统计数据加载失败：" + A.errorText(error) }));
+    });
+    return holder;
+  }
+
   function openSettings(menu, skipProbe = false) {
     state.dialog.menu = menu || state.dialog.menu || "prefs";
-    const tabs = div("flex tabs settings-tabs", [["prefs", "setReading"], ["sources", "setSources"], ["models", "setModels"]]
-      .map(([id, key]) => btn({ class: state.dialog.menu === id ? "on" : "", dataset: { menu: id }, "aria-pressed": String(state.dialog.menu === id) }, t(key))));
-    const body = state.dialog.menu === "prefs" ? prefsForm() : state.dialog.menu === "sources" ? sourcesManager() : modelsPanel();
+    const tabDefs = [["prefs", t("setReading")], ["sources", t("setSources")], ["metrics", "运行统计"], ["models", t("setModels")]];
+    const tabs = div("flex tabs settings-tabs", tabDefs
+      .map(([id, label]) => btn({ class: state.dialog.menu === id ? "on" : "", dataset: { menu: id }, "aria-pressed": String(state.dialog.menu === id) }, label)));
+    const body = state.dialog.menu === "prefs"
+      ? prefsForm()
+      : state.dialog.menu === "sources"
+        ? sourcesManager()
+        : state.dialog.menu === "metrics"
+          ? metricsPanel()
+          : modelsPanel();
     const opener = state.dialog.opener || document.activeElement;
     openPanel(t("settings"), div("stack", tabs, body));
     state.dialog = { mode: "settings", opener, itemId: null, menu: state.dialog.menu };
