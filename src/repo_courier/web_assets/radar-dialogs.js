@@ -279,7 +279,7 @@
     return holder;
   }
 
-  function openSettings(menu) {
+  function openSettings(menu, skipProbe = false) {
     state.dialog.menu = menu || state.dialog.menu || "prefs";
     const tabs = div("flex tabs settings-tabs", [["prefs", "setReading"], ["sources", "setSources"], ["models", "setModels"]]
       .map(([id, key]) => btn({ class: state.dialog.menu === id ? "on" : "", dataset: { menu: id }, "aria-pressed": String(state.dialog.menu === id) }, t(key))));
@@ -287,7 +287,11 @@
     const opener = state.dialog.opener || document.activeElement;
     openPanel(t("settings"), div("stack", tabs, body));
     state.dialog = { mode: "settings", opener, itemId: null, menu: state.dialog.menu };
-    if (state.dialog.menu === "models") A.probeApi().then(() => { if (state.dialog.mode === "settings" && state.dialog.menu === "models") openSettings("models"); });
+    if (state.dialog.menu === "models" && !skipProbe) {
+      A.probeApi().then(() => {
+        if (state.dialog.mode === "settings" && state.dialog.menu === "models") openSettings("models", true);
+      });
+    }
   }
 
   async function submitPrefs(form) {
@@ -308,6 +312,7 @@
         const saved = await A.request("/preferences", { method: "PUT", body: JSON.stringify(next) });
         state.api.preferences = true;
         state.preferences = { interests: saved.interests || [], exclusions: saved.exclusions || [], compact: Boolean(saved.compact) };
+        if (saved.reranked_run_id) state.feeds.clear();
         A.toast(t("prefsSaved"));
       } catch (error) {
         if (error.status === 404) state.api.preferences = false;
