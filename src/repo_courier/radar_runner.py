@@ -24,6 +24,7 @@ from .analysis.pipeline import AnalysisPipeline
 from .candidates import Analysis, Candidate, Source, UnifiedItem, utc_now_iso
 from .config import RepoLlmConfig
 from .database import RadarDatabase
+from .env_loader import load_dotenv
 from .llm_client import ModelClient
 from .ranking import FeedbackRecord, RankingConfig, RankingEntry, rank_candidates
 from .sources import SourceAdapter, SourceCollector, default_adapters
@@ -425,11 +426,29 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--daily", default=str(DEFAULT_DAILY_PATH), help="兼容 daily.json 输出路径")
     parser.add_argument("--sources", help="自定义信源 YAML/JSON 文件路径")
     parser.add_argument("--only", help="仅抓取指定 source_id（逗号分隔）")
-    parser.add_argument("--proxy", help="可选代理地址，如 socks5://...（写入当前进程代理环境变量）")
-    parser.add_argument("--today-limit", type=int, default=10, help="今日精选条数上限，默认 10")
+    parser.add_argument("--proxy", help="可选代理地址，如 socks5://...（覆盖 .env 的 RADAR_PROXY）")
+    parser.add_argument(
+        "--today-limit",
+        type=int,
+        default=None,
+        help="今日精选条数上限（默认读取 .env 的 RADAR_TODAY_LIMIT 或 10）",
+    )
+    parser.add_argument("--env-file", help="可选 .env 文件路径（默认读取当前目录下的 .env）")
     parser.add_argument("--no-llm", action="store_true", help="跳过模型调用，按规则基础分快速实跑")
     parser.add_argument("--verbose", action="store_true", help="输出调试日志")
     return parser
+
+
+def _resolve_today_limit(cli_limit: int | None) -> int:
+    if cli_limit is not None:
+        return max(1, int(cli_limit))
+    raw = os.getenv("RADAR_TODAY_LIMIT", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            logger.warning("忽略无效的 RADAR_TODAY_LIMIT=%r，回退默认值 10", raw)
+    return 10
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -442,10 +461,13 @@ def main(argv: list[str] | None = None) -> int:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
 
-    if args.proxy:
-        os.environ["HTTP_PROXY"] = args.proxy
-        os.environ["HTTPS_PROXY"] = args.proxy
-        os.environ["ALL_PROXY"] = args.proxy
+    load_dotenv(args.env_file)
+
+    proxy = (args.proxy or os.getenv("RADAR_PROXY", "")).strip()
+    if proxy:
+        os.environ["HTTP_PROXY"] = proxy
+        os.environ["HTTPS_PROXY"] = proxy
+        os.environ["ALL_PROXY"] = proxy
 
     try:
         sources = load_radar_sources(args.sources)
@@ -454,7 +476,7 @@ def main(argv: list[str] | None = None) -> int:
             sources = [src for src in sources if src.source_id in wanted]
             if not sources:
                 raise ValueError(f"未匹配到指定信源: {args.only}")
-        cfg = RankingConfig(today_limit=max(1, int(args.today_limit)))
+        cfg = RankingConfig(today_limit=_resolve_today_limit(args.today_limit))
         summary = run_radar(
             db_path=args.db,
             daily_path=args.daily,
