@@ -131,15 +131,24 @@ class TransformersRunner:
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         torch_dtype = getattr(torch, dtype, torch.bfloat16)
-        self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            model_path, trust_remote_code=True, local_files_only=True
+        )
         load_kwargs: dict[str, Any] = {
-            "torch_dtype": torch_dtype,
+            "dtype": torch_dtype,
             "device_map": "auto",
             "trust_remote_code": True,
+            "local_files_only": True,
+            "use_kernels": False,
         }
         if attn_implementation:
             load_kwargs["attn_implementation"] = attn_implementation
-        self.model = AutoModelForCausalLM.from_pretrained(model_path, **load_kwargs)
+        try:
+            self.model = AutoModelForCausalLM.from_pretrained(model_path, **load_kwargs)
+        except TypeError:
+            load_kwargs.pop("use_kernels", None)
+            load_kwargs["torch_dtype"] = load_kwargs.pop("dtype")
+            self.model = AutoModelForCausalLM.from_pretrained(model_path, **load_kwargs)
         self.model.eval()
         self._torch = torch
 
