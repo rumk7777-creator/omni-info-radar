@@ -159,11 +159,19 @@ class TransformersRunner:
         temperature: float,
         max_tokens: int,
     ) -> tuple[str, int, int]:
-        prompt_text = self.tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True,
-        )
+        try:
+            prompt_text = self.tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+        except TypeError:
+            prompt_text = self.tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
         inputs = self.tokenizer(prompt_text, return_tensors="pt").to(self.model.device)
         in_tokens = int(inputs["input_ids"].shape[1])
         do_sample = temperature > 0.0
