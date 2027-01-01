@@ -27,6 +27,11 @@ from .analysis.pipeline import AnalysisPipeline, PipelineConfig
 from .candidates import Analysis, Candidate, Source, UnifiedItem, utc_now_iso
 from .config import RepoLlmConfig
 from .database import RadarDatabase
+from .dcu_inference import (
+    DEFAULT_DCU_MODEL_NAME,
+    dcu_record_to_analyzed_item,
+    load_dcu_screen_results,
+)
 from .env_loader import load_dotenv
 from .llm_client import ModelClient
 from .ranking import FeedbackRecord, RankingConfig, RankingEntry, rank_candidates
@@ -721,8 +726,15 @@ def _build_ranking_entries(
             final_reason = drop_reason
         elif ai_low_value:
             stage = "rejected"
-            drop_stage = "ai_screen"
-            drop_reason = "AI 判定为低价值/无关水帖"
+            is_dcu_drop = any(
+                str(u).startswith("DCU初筛过滤:") for u in storage_analysis.unknowns
+            )
+            drop_stage = "dcu_screen" if is_dcu_drop else "ai_screen"
+            drop_reason = (
+                "DCU(Qwen) 初筛判定为低价值/无关内容"
+                if is_dcu_drop
+                else "AI 判定为低价值/无关水帖"
+            )
             final_reason = drop_reason
         elif is_classic:
             stage = "classic"
@@ -871,6 +883,14 @@ def _build_run_metrics(
     }
 
 
+def _resolve_screen_backend(cli_backend: str | None) -> str:
+    raw = (cli_backend or os.getenv("RADAR_SCREEN_BACKEND", "cloud")).strip().lower()
+    if raw in {"cloud", "dcu_offline"}:
+        return raw
+    logger.warning("未知的初筛后端 %r，自动回退 cloud", raw)
+    return "cloud"
+
+
 def run_radar(
     *,
     db_path: str | Path = DEFAULT_DB_PATH,
@@ -886,6 +906,8 @@ def run_radar(
     max_candidates: int = DEFAULT_CANDIDATES_LIMIT,
     lookback_hours: int = 72,
     reset_cursor: bool = False,
+    screen_backend: str | None = None,
+    dcu_screen_path: str | Path | None = None,
 ) -> RadarRunSummary:
     """执行一次完整的 Radar V1 采集、分析、排序、入库与 daily.json 导出。"""
     resolved_db = Path(db_path)
@@ -893,6 +915,10 @@ def run_radar(
     active_sources = list(sources) if sources is not None else default_radar_sources()
     active_adapters = adapters if adapters is not None else default_adapters()
     cfg = ranking_config or RankingConfig()
+    effective_screen_backend = _resolve_screen_backend(screen_backend)
+    resolved_dcu_path_str = (
+        str(dcu_screen_path) if dcu_screen_path else os.getenv("RADAR_DCU_SCREEN_PATH", "").strip()
+    )
 
     owned_client = False
     if use_llm and model_client is None:
@@ -978,6 +1004,68 @@ def run_radar(
             )
             items_to_analyze = [it for it in items if it.item_id not in cached_analyses]
 
+            dcu_screen_map: dict[str, AnalyzedItem] = {}
+            dcu_screen_stats: dict[str, Any] = {
+                "requested_backend": effective_screen_backend,
+                "active_backend": effective_screen_backend,
+                "fallback_to_cloud": False,
+                "aligned_valid_count": 0,
+                "kept_count": 0,
+                "dropped_count": 0,
+                "invalid_count": 0,
+            }
+            if effective_screen_backend == "dcu_offline":
+                if not resolved_dcu_path_str:
+                    logger.warning("未提供 DCU 离线初筛结果文件，自动回退原有云端/规则流程")
+                    dcu_screen_stats["active_backend"] = "cloud"
+                    dcu_screen_stats["fallback_to_cloud"] = True
+                else:
+                    known_ids = {it.item_id for it in items}
+                    dcu_report = load_dcu_screen_results(
+                        resolved_dcu_path_str, known_item_ids=known_ids
+                    )
+                    dcu_screen_stats.update(
+                        {
+                            "source_path": str(dcu_report.source_path),
+                            "aligned_valid_count": dcu_report.valid_count,
+                            "kept_count": dcu_report.kept_count,
+                            "dropped_count": dcu_report.dropped_count,
+                            "invalid_count": dcu_report.invalid_count,
+                            "unaligned_count": dcu_report.unaligned_count,
+                            "valid_rate": dcu_report.valid_rate,
+                            "keep_rate": dcu_report.keep_rate,
+                            "avg_latency_ms": dcu_report.avg_latency_ms,
+                        }
+                    )
+                    if not dcu_report.exists or not dcu_report.records:
+                        logger.warning(
+                            "DCU 离线初筛结果不可用或无有效对齐记录（%s），自动回退云端/规则流程",
+                            resolved_dcu_path_str,
+                        )
+                        dcu_screen_stats["active_backend"] = "cloud"
+                        dcu_screen_stats["fallback_to_cloud"] = True
+                    else:
+                        item_lookup = {it.item_id: it for it in items}
+                        for iid, rec in dcu_report.records.items():
+                            matched = item_lookup.get(iid)
+                            if matched is None:
+                                continue
+                            db.save_item(matched)
+                            db.save_analysis(
+                                rec.to_storage_analysis(
+                                    item_url=matched.url, content_type=matched.content_type
+                                )
+                            )
+                            dcu_screen_map[iid] = dcu_record_to_analyzed_item(
+                                matched.to_dict(), rec
+                            )
+                        # 有 DCU 初筛结果的条目需要参与本轮管线筛选（覆盖旧缓存）
+                        items_to_analyze = [
+                            it
+                            for it in items
+                            if it.item_id not in cached_analyses or it.item_id in dcu_screen_map
+                        ]
+
             analyzed_map: dict[str, AnalyzedItem] = {}
             used_llm = bool(use_llm and model_client is not None and cached_analyses)
             llm_input_tokens = 0
@@ -988,8 +1076,13 @@ def run_radar(
                 llm_concurrency = _resolve_env_int("RADAR_LLM_CONCURRENCY", 4, minimum=1)
                 deep_limit = _resolve_env_int("RADAR_DEEP_LIMIT", 10, minimum=0)
                 t_llm = time.monotonic()
+                backend_label = (
+                    f"DCU初筛({len(dcu_screen_map)}条) + 云端精析"
+                    if dcu_screen_map
+                    else "云端粗筛与精析"
+                )
                 print(
-                    f"[2/3] 正在模型粗筛与精析（新增待分析 {len(items_to_analyze)} 条，"
+                    f"[2/3] 正在{backend_label}（待分析 {len(items_to_analyze)} 条，"
                     f"复用缓存 {len(cached_analyses)} 条，并发 {llm_concurrency}，"
                     f"精析上限 {deep_limit}）...",
                     flush=True,
@@ -999,7 +1092,10 @@ def run_radar(
                     deep_per_day=deep_limit,
                 )
                 pipeline = AnalysisPipeline(
-                    model_client, config=pipeline_cfg, model_name=model_name
+                    model_client,
+                    config=pipeline_cfg,
+                    model_name=model_name,
+                    dcu_screen_results=dcu_screen_map or None,
                 )
                 pipeline_result = pipeline.run(
                     [item.to_dict() for item in items_to_analyze],
@@ -1011,10 +1107,21 @@ def run_radar(
                 llm_output_tokens = pipeline_result.usage.output_tokens
                 llm_model_calls = pipeline_result.usage.model_calls
                 llm_cache_hits += pipeline_result.usage.cache_hits
+                dcu_screen_stats["deep_analyzed_count"] = pipeline_result.usage.deep_analyzed
+                dcu_screen_stats["dcu_screen_hits"] = pipeline_result.usage.dcu_screen_hits
+                dcu_screen_stats["dcu_screen_drops"] = pipeline_result.usage.dcu_screen_drops
                 used_llm = True
                 print(
                     f"      模型完成：调用 {pipeline_result.usage.model_calls} 次"
                     f"（{time.monotonic() - t_llm:.1f}s）",
+                    flush=True,
+                )
+            elif dcu_screen_map:
+                analyzed_map.update(dcu_screen_map)
+                model_name = model_name or DEFAULT_DCU_MODEL_NAME
+                print(
+                    f"[2/3] 已应用 DCU 离线初筛结果 {len(dcu_screen_map)} 条"
+                    "（未启用云端精析，缺失条目自动降级规则分）",
                     flush=True,
                 )
             elif use_llm and model_client is not None and cached_analyses:
@@ -1087,6 +1194,8 @@ def run_radar(
                 sources_failed=sources_failed,
             )
             run_metrics["discovered_sources_count"] = discovered_count
+            run_metrics["screen_backend"] = dcu_screen_stats["active_backend"]
+            run_metrics["dcu_screen"] = dcu_screen_stats
             db.save_run_metrics(run_id, run_metrics)
 
             failure_pairs = tuple(
@@ -1246,6 +1355,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="今日精选条数上限（默认读取 .env 的 RADAR_TODAY_LIMIT 或 10）",
     )
     parser.add_argument("--env-file", help="可选 .env 文件路径（默认读取当前目录下的 .env）")
+    parser.add_argument(
+        "--screen-backend",
+        choices=("cloud", "dcu_offline"),
+        default=None,
+        help="第一阶段初筛后端：cloud（默认云端API）或 dcu_offline（海光DCU离线结果）",
+    )
+    parser.add_argument(
+        "--dcu-screen-file",
+        default=None,
+        help="DCU 离线初筛结果 JSONL 路径（覆盖 RADAR_DCU_SCREEN_PATH）",
+    )
     parser.add_argument("--no-llm", action="store_true", help="跳过模型调用，按规则基础分快速实跑")
     parser.add_argument("--verbose", action="store_true", help="输出调试日志")
     return parser
@@ -1307,6 +1427,8 @@ def main(argv: list[str] | None = None) -> int:
             sources=sources,
             ranking_config=cfg,
             use_llm=not args.no_llm,
+            screen_backend=args.screen_backend,
+            dcu_screen_path=args.dcu_screen_file,
         )
     except Exception as exc:
         logger.error("Radar 运行失败: %s", exc)

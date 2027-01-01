@@ -102,9 +102,11 @@ class UsageStats:
     pending: int = 0
     deep_analyzed: int = 0
     budget_stops: int = 0
+    dcu_screen_hits: int = 0
+    dcu_screen_drops: int = 0
 
     def to_dict(self) -> dict[str, int]:
-        return {
+        data = {
             "model_calls": self.model_calls,
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
@@ -114,6 +116,10 @@ class UsageStats:
             "deep_analyzed": self.deep_analyzed,
             "budget_stops": self.budget_stops,
         }
+        if self.dcu_screen_hits > 0 or self.dcu_screen_drops > 0:
+            data["dcu_screen_hits"] = self.dcu_screen_hits
+            data["dcu_screen_drops"] = self.dcu_screen_drops
+        return data
 
 
 @dataclass(slots=True)
@@ -152,6 +158,7 @@ class AnalysisPipeline:
         cache: AnalysisCache | None = None,
         model_name: str = "",
         model_ready: bool = True,
+        dcu_screen_results: Mapping[str, AnalyzedItem] | None = None,
     ) -> None:
         self._model_client = model_client
         self._config = config or PipelineConfig()
@@ -159,6 +166,7 @@ class AnalysisPipeline:
         self._cache = cache if cache is not None else AnalysisCache()
         self._model_name = model_name
         self._model_ready = model_ready
+        self._dcu_screen_results = dict(dcu_screen_results) if dcu_screen_results else {}
 
     # ------------------------------------------------------------------
     # 公开 API
@@ -170,10 +178,17 @@ class AnalysisPipeline:
         *,
         profile_tags: list[str] | None = None,
         profile_version: str | None = None,
+        dcu_screen_results: Mapping[str, AnalyzedItem] | None = None,
     ) -> PipelineResult:
         """粗筛全部条目，再对可精析者做证据精析，返回完整结果。"""
         usage = UsageStats()
-        screened = self.screen_batch(items, profile_tags=profile_tags, usage=usage)
+        screened = self.screen_batch(
+            items,
+            profile_tags=profile_tags,
+            profile_version=profile_version,
+            usage=usage,
+            dcu_screen_results=dcu_screen_results,
+        )
         refined = self.deep_analyze(
             screened,
             profile_tags=profile_tags,
@@ -189,11 +204,15 @@ class AnalysisPipeline:
         profile_tags: list[str] | None = None,
         profile_version: str | None = None,
         usage: UsageStats | None = None,
+        dcu_screen_results: Mapping[str, AnalyzedItem] | None = None,
     ) -> list[AnalyzedItem]:
         """批量粗筛（每批 ``batch_size`` 条），返回按输入顺序的结果。"""
         usage = usage or UsageStats()
         results: list[AnalyzedItem] = []
 
+        active_dcu = (
+            dcu_screen_results if dcu_screen_results is not None else self._dcu_screen_results
+        )
         to_screen: list[Mapping[str, Any]] = []
         for item in items:
             item_id = _item_id(item)
@@ -205,6 +224,22 @@ class AnalysisPipeline:
                         item=item,
                         analysis=Analysis.pending(item_id, kind=kind, unknowns=[_PENDING_UNKNOWN]),
                         dimensions=DimensionScores(),
+                    )
+                )
+                continue
+            if active_dcu and item_id in active_dcu:
+                dcu_entry = active_dcu[item_id]
+                usage.dcu_screen_hits += 1
+                if (
+                    dcu_entry.dimensions.long_term == 0
+                    and dcu_entry.dimensions.utility_or_inspiration == 0
+                ):
+                    usage.dcu_screen_drops += 1
+                results.append(
+                    AnalyzedItem(
+                        item=item,
+                        analysis=dcu_entry.analysis,
+                        dimensions=dcu_entry.dimensions,
                     )
                 )
                 continue
