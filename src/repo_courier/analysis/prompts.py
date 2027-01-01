@@ -66,7 +66,9 @@ def build_screen_messages(
         "严格过滤无实用价值的水帖：纯吐槽、账号封禁/找回求助、纯伸手提问无解法、"
         "薅羊毛/额度抱怨、与 AI 或软件工程无关的日常水帖，必须将 long_term 与 "
         "utility_or_inspiration 均评为 0 分，并在 unknowns 注明“低价值水帖/无实用干货”。"
-        "证据来源 basis 只取 official/firsthand/independent/secondary/unverified/unknown。"
+        "证据来源 basis 只取 official/firsthand/independent/secondary/unverified/unknown："
+        "仅厂商官方公告/版本发布标 official；GitHub 开源仓库 README 与个人博客实测标 firsthand；"
+        "社区讨论/早期传闻/尚未验证的新玩法标 unverified 或 secondary。"
     )
     user = (
         "关注主题标签："
@@ -109,7 +111,9 @@ def build_deep_messages(
         f"{language_rule}"
         "如果该帖属于纯吐槽、账号封禁求助或无实际干货的水帖，必须将 long_term 与 "
         "utility_or_inspiration 均评为 0 分并在 unknowns 说明。"
-        "basis 只取 official/firsthand/independent/secondary/unverified/unknown。"
+        "basis 只取 official/firsthand/independent/secondary/unverified/unknown："
+        "仅厂商官方公告/版本发布标 official；GitHub 开源仓库与个人博客实测标 firsthand；"
+        "早期前沿线索/未完全验证的社区动向标 unverified。"
     )
     user = (
         "关注主题标签："

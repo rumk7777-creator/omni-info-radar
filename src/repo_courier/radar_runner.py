@@ -548,9 +548,68 @@ def run_radar(
                         else (item.summary or item.title)[:120]
                     )
 
+                if item.content_type == "repo" and storage_analysis.evidence:
+                    normalized_evidence = [
+                        {**ev, "basis": "firsthand"}
+                        if isinstance(ev, dict)
+                        and str(ev.get("basis", "")).lower() == "official"
+                        else ev
+                        for ev in storage_analysis.evidence
+                    ]
+                    storage_analysis = replace(storage_analysis, evidence=normalized_evidence)
+
+                bases = {
+                    str(ev.get("basis", "")).lower()
+                    for ev in storage_analysis.evidence
+                    if isinstance(ev, dict)
+                }
+                frontier_text = " ".join(
+                    [
+                        item.title,
+                        storage_analysis.claim,
+                        " ".join(storage_analysis.topics),
+                    ]
+                ).lower()
+                frontier_keywords = (
+                    "前沿",
+                    "趋势",
+                    "研究",
+                    "论文",
+                    "基准",
+                    "新模型",
+                    "预测",
+                    "路线图",
+                    "突破",
+                    "展望",
+                    "arxiv",
+                    "benchmark",
+                    "paper",
+                    "research",
+                )
+                is_frontier = (
+                    not ai_low_value
+                    and item.content_status != "title_only"
+                    and item.content_type not in {"repo", "release"}
+                    and "official" not in bases
+                    and (
+                        "unverified" in bases
+                        or (
+                            dims.get("novelty", 0) >= 2
+                            and item.source_platform
+                            in {"rss", "hn", "hackernews", "v2ex", "linuxdo"}
+                            and (
+                                item.source_platform in {"hn", "hackernews"}
+                                or any(kw in frontier_text for kw in frontier_keywords)
+                            )
+                        )
+                    )
+                )
+
                 stage = "pending" if item.content_status == "title_only" else "main"
                 if ai_low_value:
                     stage = "rejected"
+                elif is_frontier:
+                    stage = "explore"
                 candidate = Candidate(
                     run_id=run_id,
                     item_id=item.item_id,
@@ -687,7 +746,12 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(f"未匹配到指定信源: {args.only}")
         today_limit = _resolve_today_limit(args.today_limit)
         per_source_cap = max(4, today_limit // 3) if not args.only else 0
-        cfg = RankingConfig(today_limit=today_limit, max_per_source=per_source_cap)
+        explore_cap = max(4, today_limit // 4)
+        cfg = RankingConfig(
+            today_limit=today_limit,
+            explore_max=explore_cap,
+            max_per_source=per_source_cap,
+        )
         summary = run_radar(
             db_path=args.db,
             daily_path=args.daily,
