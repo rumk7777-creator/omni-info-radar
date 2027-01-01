@@ -85,10 +85,10 @@ def test_migration_copy_feedback_undo_and_atomic_daily_export(tmp_path) -> None:
         backup = database.backup(tmp_path / "radar-copy.db")
 
     with RadarDatabase(backup) as migrated:
-        assert migrated.schema_revision == 1
+        assert migrated.schema_revision == 2
         migrated.migrate(0)
         assert migrated.schema_revision == 0
-        migrated.migrate(1)
+        migrated.migrate(2)
         assert migrated.list_candidates(run_id) == []
     with RadarDatabase(path) as original:
         assert original.get_item(item.item_id) is not None

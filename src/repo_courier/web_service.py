@@ -369,6 +369,7 @@ def create_radar_router(
         state.commit_locked()
         return record
 
+    sqlite_db = getattr(provider, "db", None)
     router = APIRouter(prefix=RADAR_API_PREFIX, tags=["radar"])
 
     @router.get("/feed")
@@ -386,6 +387,52 @@ def create_radar_router(
     @router.post("/impressions")
     def create_impressions(payload: ImpressionBatch | ImpressionIn) -> dict[str, Any]:
         requests = payload.impressions if isinstance(payload, ImpressionBatch) else [payload]
+        if sqlite_db is not None:
+            public_db: list[dict[str, Any]] = []
+            for req in requests:
+                if sqlite_db.get_item(req.item_id) is not None:
+                    rec = sqlite_db.upsert_impression_for_api(
+                        req.run_id,
+                        req.item_id,
+                        req.position,
+                        need_id=req.need_id or "",
+                        score_version=req.score_version or "",
+                    )
+                    public_db.append(_public_impression(rec, simulated))
+                else:
+                    with state.lock:
+                        record = next(
+                            (
+                                candidate
+                                for candidate in state._data["impressions"].values()
+                                if candidate["run_id"] == req.run_id
+                                and candidate["item_id"] == req.item_id
+                            ),
+                            None,
+                        )
+                        if record is None:
+                            now_ts = utc_now()
+                            record = {
+                                "impression_id": f"imp-{uuid4().hex[:12]}",
+                                "position": req.position,
+                                "run_id": req.run_id,
+                                "item_id": req.item_id,
+                                "need_id": req.need_id,
+                                "score_version": req.score_version,
+                                "grade": None,
+                                "saved": False,
+                                "reason": None,
+                                "history": [],
+                                "created_at": now_ts,
+                                "updated_at": now_ts,
+                            }
+                            state._data["impressions"][record["impression_id"]] = record
+                            state.commit_locked()
+                    public_db.append(_public_impression(record, simulated))
+            if isinstance(payload, ImpressionBatch):
+                return {"impressions": public_db, "simulated": simulated}
+            return public_db[0]
+
         now = utc_now()
         created = False
         with state.lock:
@@ -432,6 +479,16 @@ def create_radar_router(
             raise HTTPException(
                 status_code=400, detail="至少提供一个要修改的字段（grade / saved / reason）"
             )
+        if sqlite_db is not None and sqlite_db.get_feedback(impression_id) is not None:
+            from .database import _UNSET
+
+            result = sqlite_db.update_feedback_for_api(
+                impression_id,
+                grade=body.grade if "grade" in fields else _UNSET,
+                saved=body.saved if ("saved" in fields and body.saved is not None) else _UNSET,
+                reason=body.reason if "reason" in fields else _UNSET,
+            )
+            return {**result, "simulated": simulated}
         with state.lock:
             record = state._data["impressions"].get(impression_id)
             if record is None:
@@ -467,6 +524,13 @@ def create_radar_router(
     ) -> dict[str, Any]:
         if state_filter is not None and state_filter not in SOURCE_STATES:
             raise HTTPException(status_code=400, detail="state 仅支持 observing / core / removed")
+        if sqlite_db is not None:
+            sources = [
+                dict(source)
+                for source in provider.sources()
+                if state_filter is None or source.get("state") == state_filter
+            ]
+            return {"sources": sources, "simulated": simulated}
         with state.lock:
             overrides = {key: dict(value) for key, value in state._data["sources"].items()}
         sources = []
@@ -484,6 +548,19 @@ def create_radar_router(
         fields = body.model_fields_set
         if not fields:
             raise HTTPException(status_code=400, detail="至少提供一个要修改的字段（state / note）")
+        if sqlite_db is not None:
+            from .database import _UNSET
+
+            sqlite_db.update_source_for_api(
+                source_id,
+                state=body.state if ("state" in fields and body.state is not None) else _UNSET,
+                note=body.note if "note" in fields else _UNSET,
+            )
+            merged = next(
+                dict(source) for source in provider.sources() if source["source_id"] == source_id
+            )
+            merged["simulated"] = simulated
+            return merged
         with state.lock:
             override = state._data["sources"].setdefault(source_id, {})
             if "state" in fields and body.state is not None:
@@ -555,6 +632,8 @@ def create_radar_router(
     # ---- 契约扩展：阅读偏好持久化（web_service 自有，待 INT-02 定版后并入正式契约） ----
     @router.get("/preferences")
     def get_preferences() -> dict[str, Any]:
+        if sqlite_db is not None:
+            return _public_preferences(sqlite_db.get_preferences(), simulated)
         with state.lock:
             record = dict(state._data["preferences"])
         return _public_preferences(record, simulated)
@@ -564,6 +643,42 @@ def create_radar_router(
         fields = body.model_fields_set
         if not fields:
             raise HTTPException(status_code=400, detail="至少提供一个要修改的字段")
+        if sqlite_db is not None:
+            from .database import _UNSET
+            from .radar_runner import rerank_from_db
+
+            snapshot = sqlite_db.save_preferences(
+                interests=(
+                    body.interests
+                    if ("interests" in fields and body.interests is not None)
+                    else _UNSET
+                ),
+                exclusions=(
+                    body.exclusions
+                    if ("exclusions" in fields and body.exclusions is not None)
+                    else _UNSET
+                ),
+                compact=(
+                    body.compact
+                    if ("compact" in fields and body.compact is not None)
+                    else _UNSET
+                ),
+            )
+            reranked_run_id = None
+            if "interests" in fields or "exclusions" in fields:
+                try:
+                    summary = rerank_from_db(
+                        sqlite_db,
+                        daily_path=getattr(provider, "daily_path", Path("data/daily.json")),
+                    )
+                    if summary is not None:
+                        reranked_run_id = summary.run_id
+                except Exception as exc:
+                    logger.warning("偏好变更后零模型重排失败: %s", exc)
+            response = _public_preferences(snapshot, simulated)
+            if reranked_run_id is not None:
+                response["reranked_run_id"] = reranked_run_id
+            return response
         with state.lock:
             record = state._data["preferences"]
             for key in ("interests", "exclusions"):

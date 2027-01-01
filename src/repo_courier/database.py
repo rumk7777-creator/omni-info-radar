@@ -25,7 +25,7 @@ from .candidates import (
     utc_now_iso,
 )
 
-SCHEMA_REVISION = 1
+SCHEMA_REVISION = 2
 
 MIGRATION_1 = """
 CREATE TABLE runs (
@@ -144,7 +144,20 @@ CREATE TABLE feedback_events (
 );
 """
 
+MIGRATION_2 = """
+CREATE TABLE IF NOT EXISTS preferences (
+    pref_key TEXT PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+ROLLBACK_2 = """
+DROP TABLE IF EXISTS preferences;
+"""
+
 ROLLBACK_1 = """
+DROP TABLE IF EXISTS preferences;
 DROP TABLE IF EXISTS feedback_events;
 DROP TABLE IF EXISTS feedback;
 DROP TABLE IF EXISTS impressions;
@@ -158,6 +171,12 @@ DROP TABLE IF EXISTS runs;
 """
 
 _UNSET = object()
+
+DEFAULT_PREFERENCES: dict[str, Any] = {
+    "interests": [],
+    "exclusions": [],
+    "compact": False,
+}
 
 
 class RadarDatabase:
@@ -191,27 +210,31 @@ class RadarDatabase:
         return int(self._connection.execute("PRAGMA user_version").fetchone()[0])
 
     def migrate(self, target_revision: int = SCHEMA_REVISION) -> None:
-        if target_revision not in {0, SCHEMA_REVISION}:
+        if target_revision not in {0, 1, SCHEMA_REVISION}:
             raise ValueError("没有对应的迁移路径")
         with self._lock:
             current = self.schema_revision
             if current > SCHEMA_REVISION:
                 raise RuntimeError("数据库由更新版本创建，拒绝降级")
-            if current == target_revision:
-                return
-            if current == 0 and target_revision == 1:
-                script = MIGRATION_1
-            elif current == 1 and target_revision == 0:
-                script = ROLLBACK_1
-            else:
-                raise ValueError("没有对应的迁移路径")
-            try:
-                self._connection.executescript(
-                    f"BEGIN IMMEDIATE;\n{script}\nPRAGMA user_version = {target_revision};\nCOMMIT;"
-                )
-            except Exception:
-                self._connection.rollback()
-                raise
+            while current != target_revision:
+                if current == 0 and target_revision >= 1:
+                    next_rev, script = 1, MIGRATION_1
+                elif current == 1 and target_revision >= 2:
+                    next_rev, script = 2, MIGRATION_2
+                elif current == 2 and target_revision <= 1:
+                    next_rev, script = 1, ROLLBACK_2
+                elif current == 1 and target_revision == 0:
+                    next_rev, script = 0, ROLLBACK_1
+                else:
+                    raise ValueError("没有对应的迁移路径")
+                try:
+                    self._connection.executescript(
+                        f"BEGIN IMMEDIATE;\n{script}\nPRAGMA user_version = {next_rev};\nCOMMIT;"
+                    )
+                except Exception:
+                    self._connection.rollback()
+                    raise
+                current = next_rev
 
     def backup(self, destination: str | Path) -> Path:
         destination = Path(destination)
@@ -620,6 +643,293 @@ class RadarDatabase:
             ),
         )
 
+    def get_preferences(self) -> dict[str, Any]:
+        row = self._connection.execute(
+            "SELECT payload_json, updated_at FROM preferences WHERE pref_key = 'default'"
+        ).fetchone()
+        if row is None:
+            return {**DEFAULT_PREFERENCES, "updated_at": None}
+        data = _payload(row)
+        return {
+            "interests": [str(v) for v in data.get("interests", []) if str(v).strip()],
+            "exclusions": [str(v) for v in data.get("exclusions", []) if str(v).strip()],
+            "compact": bool(data.get("compact", False)),
+            "updated_at": row["updated_at"],
+        }
+
+    def save_preferences(
+        self,
+        *,
+        interests: Any = _UNSET,
+        exclusions: Any = _UNSET,
+        compact: Any = _UNSET,
+    ) -> dict[str, Any]:
+        with self._lock, self._connection:
+            current = self.get_preferences()
+            updated = {
+                "interests": current["interests"] if interests is _UNSET else list(interests),
+                "exclusions": current["exclusions"] if exclusions is _UNSET else list(exclusions),
+                "compact": current["compact"] if compact is _UNSET else bool(compact),
+            }
+            now = utc_now_iso()
+            self._connection.execute(
+                """
+                INSERT INTO preferences(pref_key, payload_json, updated_at)
+                VALUES ('default', ?, ?)
+                ON CONFLICT(pref_key) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    updated_at = excluded.updated_at
+                """,
+                (_json(updated), now),
+            )
+            return {**updated, "updated_at": now}
+
+    def _feedback_history(self, impression_id: str) -> list[dict[str, Any]]:
+        rows = self._connection.execute(
+            """
+            SELECT previous_grade, previous_saved, previous_note
+            FROM feedback_events
+            WHERE impression_id = ?
+            ORDER BY feedback_event_id ASC
+            """,
+            (impression_id,),
+        ).fetchall()
+        return [
+            {
+                "grade": row["previous_grade"],
+                "saved": bool(row["previous_saved"]),
+                "reason": row["previous_note"] or None,
+            }
+            for row in rows
+        ]
+
+    def upsert_impression_for_api(
+        self,
+        run_id: str,
+        item_id: str,
+        position: int,
+        *,
+        need_id: str = "",
+        score_version: str = "",
+    ) -> dict[str, Any]:
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                "SELECT payload_json FROM impressions WHERE run_id = ? AND item_id = ? LIMIT 1",
+                (run_id, item_id),
+            ).fetchone()
+            if row is not None:
+                imp = Impression.from_dict(_payload(row))
+            else:
+                imp = Impression(
+                    impression_id=f"imp-{uuid.uuid4().hex[:12]}",
+                    position=max(1, int(position)),
+                    run_id=run_id,
+                    item_id=item_id,
+                    need_id=need_id or "ai-practice",
+                    score_version=score_version or "s3.v1",
+                    shown_at=utc_now_iso(),
+                )
+                self.save_impression(imp)
+            fb = self.get_feedback(imp.impression_id)
+            return {
+                "impression_id": imp.impression_id,
+                "run_id": imp.run_id,
+                "item_id": imp.item_id,
+                "position": imp.position,
+                "need_id": imp.need_id,
+                "score_version": imp.score_version,
+                "shown_at": imp.shown_at,
+                "grade": fb.grade if fb else None,
+                "saved": bool(fb.saved) if fb else False,
+                "reason": (fb.note or None) if fb else None,
+                "history": self._feedback_history(imp.impression_id),
+                "updated_at": fb.updated_at if fb else imp.shown_at,
+            }
+
+    def update_feedback_for_api(
+        self,
+        impression_id: str,
+        *,
+        grade: Any = _UNSET,
+        saved: Any = _UNSET,
+        reason: Any = _UNSET,
+    ) -> dict[str, Any]:
+        with self._lock, self._connection:
+            current = self.get_feedback(impression_id)
+            if current is None:
+                raise KeyError(f"未知 impression_id: {impression_id}")
+            previous = {
+                "grade": current.grade,
+                "saved": bool(current.saved),
+                "reason": current.note or None,
+            }
+            next_grade = current.grade if grade is _UNSET else grade
+            next_saved = current.saved if saved is _UNSET else bool(saved)
+            next_note = current.note if reason is _UNSET else (reason or "")
+            changed = (
+                next_grade != current.grade
+                or next_saved != current.saved
+                or next_note != current.note
+            )
+            if changed:
+                updated = Feedback(
+                    impression_id=impression_id,
+                    grade=next_grade,
+                    saved=next_saved,
+                    note=next_note,
+                    updated_at=utc_now_iso(),
+                )
+                self._write_feedback(current, updated, "set")
+            else:
+                updated = current
+            return {
+                "impression_id": impression_id,
+                "grade": updated.grade,
+                "saved": bool(updated.saved),
+                "reason": updated.note or None,
+                "previous": previous,
+                "history": self._feedback_history(impression_id),
+                "changed": changed,
+            }
+
+    def update_source_for_api(
+        self,
+        source_id: str,
+        *,
+        state: Any = _UNSET,
+        note: Any = _UNSET,
+    ) -> Source:
+        with self._lock, self._connection:
+            current = self.get_source(source_id)
+            if current is None:
+                raise KeyError(f"未知 source_id: {source_id}")
+            next_config = dict(current.config)
+            if note is not _UNSET:
+                if note is None:
+                    next_config.pop("note", None)
+                else:
+                    next_config["note"] = str(note)
+            next_state = current.state if (state is _UNSET or state is None) else str(state)
+            return self.update_source(source_id, state=next_state, config=next_config)
+
+    def migrate_state_json(self, state_path: Path | None) -> dict[str, int]:
+        """幂等迁移旧 state.json 中的偏好、信源状态和有效反馈到 SQLite。"""
+        stats = {"preferences": 0, "sources": 0, "feedback": 0}
+        if state_path is None or not Path(state_path).is_file():
+            return stats
+        with self._lock:
+            marker = self._connection.execute(
+                "SELECT 1 FROM preferences WHERE pref_key = 'state_json_migrated'"
+            ).fetchone()
+            if marker is not None:
+                return stats
+        try:
+            raw = json.loads(Path(state_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return stats
+        if not isinstance(raw, dict):
+            return stats
+        with self._lock, self._connection:
+            has_prefs = self._connection.execute(
+                "SELECT 1 FROM preferences WHERE pref_key = 'default'"
+            ).fetchone()
+            raw_prefs = raw.get("preferences")
+            if has_prefs is None and isinstance(raw_prefs, dict):
+                interests = [str(v) for v in raw_prefs.get("interests", []) if str(v).strip()]
+                exclusions = [str(v) for v in raw_prefs.get("exclusions", []) if str(v).strip()]
+                compact = bool(raw_prefs.get("compact", False))
+                if interests or exclusions or compact:
+                    self.save_preferences(
+                        interests=interests, exclusions=exclusions, compact=compact
+                    )
+                    stats["preferences"] = 1
+            raw_sources = raw.get("sources")
+            if isinstance(raw_sources, dict):
+                for sid, override in raw_sources.items():
+                    if not isinstance(override, dict) or self.get_source(str(sid)) is None:
+                        continue
+                    st = override.get("state")
+                    note = override.get("note", _UNSET)
+                    if st in {"observing", "core", "removed"} or note is not _UNSET:
+                        self.update_source_for_api(
+                            str(sid),
+                            state=st if st in {"observing", "core", "removed"} else _UNSET,
+                            note=note,
+                        )
+                        stats["sources"] += 1
+            raw_imps = raw.get("impressions")
+            if isinstance(raw_imps, dict):
+                for imp_data in raw_imps.values():
+                    if not isinstance(imp_data, dict):
+                        continue
+                    item_id = str(imp_data.get("item_id") or "")
+                    run_id = str(imp_data.get("run_id") or "")
+                    grade = imp_data.get("grade")
+                    saved = bool(imp_data.get("saved", False))
+                    reason = imp_data.get("reason")
+                    if not item_id or not run_id or (grade is None and not saved and not reason):
+                        continue
+                    if self.get_item(item_id) is None:
+                        continue
+                    rec = self.upsert_impression_for_api(
+                        run_id,
+                        item_id,
+                        int(imp_data.get("position", 1) or 1),
+                        need_id=str(imp_data.get("need_id") or ""),
+                        score_version=str(imp_data.get("score_version") or ""),
+                    )
+                    if rec["grade"] is None and not rec["saved"] and not rec["reason"]:
+                        self.update_feedback_for_api(
+                            rec["impression_id"],
+                            grade=grade,
+                            saved=saved,
+                            reason=reason,
+                        )
+                        stats["feedback"] += 1
+            self._connection.execute(
+                """
+                INSERT OR REPLACE INTO preferences(pref_key, payload_json, updated_at)
+                VALUES ('state_json_migrated', ?, ?)
+                """,
+                (_json({"source": str(state_path), "stats": stats}), utc_now_iso()),
+            )
+        return stats
+
+    def list_classic_eligible_items(
+        self,
+        *,
+        min_age_days: int = 30,
+        limit: int = 200,
+        now: datetime | None = None,
+    ) -> list[UnifiedItem]:
+        """主动查询发布时间（或采集时间）超过 min_age_days 天的历史候选，供经典回顾筛选。"""
+        ref = now or datetime.now(timezone.utc)
+        if ref.tzinfo is None:
+            ref = ref.replace(tzinfo=timezone.utc)
+        cutoff = ref - timedelta(days=max(1, int(min_age_days)))
+        rows = self._connection.execute(
+            "SELECT payload_json FROM unified_items ORDER BY collected_at DESC"
+        ).fetchall()
+        eligible: list[tuple[datetime, UnifiedItem]] = []
+        for row in rows:
+            try:
+                item = UnifiedItem.from_dict(_payload(row))
+            except Exception:
+                continue
+            stamp_raw = item.published_at or item.collected_at
+            if not stamp_raw:
+                continue
+            try:
+                dt = datetime.fromisoformat(stamp_raw.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            if dt <= cutoff:
+                eligible.append((dt, item))
+        eligible.sort(key=lambda pair: pair[0], reverse=True)
+        return [item for _, item in eligible[:limit]]
+
     def get_feed(self, run_id: str | None = None, *, view: str = "today") -> dict[str, Any]:
         if view not in {"today", "classic", "archive"}:
             raise ValueError("feed.view 仅允许 today/classic/archive")
@@ -632,8 +942,8 @@ class RadarDatabase:
             rows = self._connection.execute(
                 """
                 SELECT item_id
-                FROM items
-                ORDER BY COALESCE(NULLIF(published_at, ''), collected_at) DESC, item_id ASC
+                FROM unified_items
+                ORDER BY collected_at DESC, item_id ASC
                 LIMIT 300
                 """
             ).fetchall()
@@ -674,6 +984,13 @@ class RadarDatabase:
                         "candidate": candidate_dict,
                     }
                 )
+            records.sort(
+                key=lambda rec: (
+                    str(rec["item"].get("published_at") or rec["item"].get("collected_at") or ""),
+                    str(rec["item"].get("item_id") or ""),
+                ),
+                reverse=True,
+            )
             return {
                 "run_id": run_id or "archive",
                 "items": records,

@@ -17,6 +17,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -295,7 +296,12 @@ def _load_recent_feedback_records(db: RadarDatabase) -> list[FeedbackRecord]:
     records: list[FeedbackRecord] = []
     for row in rows:
         item_data = json.loads(row["item_json"])
-        author_id = str(item_data.get("author_id") or "")
+        author_id = str(
+            item_data.get("author_id")
+            or item_data.get("author")
+            or item_data.get("source_id")
+            or ""
+        )
         if not author_id:
             continue
         topics: list[str] = []
@@ -324,21 +330,29 @@ def _sync_sources_to_db(
     sources: Sequence[Source],
     *,
     reset_cursor: bool = False,
-) -> None:
-    """将最新信源配置同步到 SQLite，保留 state；URL 变更或显式重置时清空旧游标。"""
+) -> list[Source]:
+    """将最新信源配置同步到 SQLite，保留用户 state 与 note；返回同步后的信源列表。"""
+    synced: list[Source] = []
     for src in sources:
         existing = db.get_source(src.source_id)
         if existing is None:
             db.save_source(src)
+            synced.append(src)
             continue
         keep_cursor = "" if (reset_cursor or existing.url != src.url) else existing.cursor
+        merged_config = dict(src.config)
+        if "note" in existing.config and "note" not in merged_config:
+            merged_config["note"] = existing.config["note"]
         merged = replace(
             src,
             state=existing.state,
             cursor=keep_cursor,
+            config=merged_config,
             created_at=existing.created_at,
         )
         db.save_source(merged)
+        synced.append(merged)
+    return synced
 
 
 def _load_recent_db_items(
@@ -380,24 +394,32 @@ def _load_cached_analyses(
     db: RadarDatabase,
     item_ids: Sequence[str],
     *,
-    model_name: str,
+    model_name: str = "",
+    require_brief: bool = True,
 ) -> dict[str, tuple[Analysis, dict[str, int | None]]]:
-    """复用 SQLite 中同模型已生成的中文精析结果（含 brief），避免重复调模型。"""
-    if not item_ids or not model_name:
+    """复用 SQLite 中已生成的结构化分析结果，避免无必要重复调模型。"""
+    if not item_ids:
         return {}
     placeholders = ",".join("?" for _ in item_ids)
+    params: list[Any] = list(item_ids)
+    model_clause = ""
+    status_clause = "AND a.analysis_status IN ('ok', 'fallback')"
+    if model_name:
+        model_clause = "AND a.model = ?"
+        status_clause = "AND a.analysis_status = 'ok'"
+        params.append(model_name)
     rows = db._connection.execute(
         f"""
         SELECT a.item_id, a.payload_json AS analysis_json,
                (SELECT c.payload_json FROM candidates c
-                WHERE c.item_id = a.item_id ORDER BY c.created_at DESC LIMIT 1) AS cand_json
+                WHERE c.item_id = a.item_id ORDER BY c.candidate_id DESC LIMIT 1) AS cand_json
         FROM analyses a
         WHERE a.item_id IN ({placeholders})
-          AND a.analysis_status = 'ok'
-          AND a.model = ?
+          {status_clause}
+          {model_clause}
         ORDER BY a.analyzed_at DESC
         """,
-        (*item_ids, model_name),
+        params,
     ).fetchall()
     cached: dict[str, tuple[Analysis, dict[str, int | None]]] = {}
     for row in rows:
@@ -406,18 +428,255 @@ def _load_cached_analyses(
             continue
         try:
             analysis_obj = Analysis.from_dict(json.loads(row["analysis_json"]))
-            if not analysis_obj.brief:
+            if require_brief and not analysis_obj.brief:
                 continue
             dims: dict[str, int | None] = {}
             if row["cand_json"]:
                 cand_data = json.loads(row["cand_json"])
                 raw_dims = cand_data.get("dimensions")
                 if isinstance(raw_dims, dict):
-                    dims = raw_dims
+                    dims = dict(raw_dims)
             cached[iid] = (analysis_obj, dims)
         except Exception:
             continue
     return cached
+
+
+def _match_keywords(text: str, keywords: Sequence[str]) -> str:
+    haystack = text.lower()
+    for raw in keywords:
+        kw = str(raw).strip()
+        if kw and kw.lower() in haystack:
+            return kw
+    return ""
+
+
+def _is_classic_aged(
+    item: UnifiedItem,
+    *,
+    min_age_days: int = 30,
+    now: datetime | None = None,
+) -> bool:
+    stamp = item.published_at or item.collected_at
+    if not stamp:
+        return False
+    try:
+        dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False
+    ref = now or datetime.now(timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    return dt <= ref - timedelta(days=max(1, int(min_age_days)))
+
+
+def _build_ranking_entries(
+    items: Sequence[UnifiedItem],
+    *,
+    run_id: str,
+    cfg: RankingConfig,
+    analyzed_map: dict[str, AnalyzedItem],
+    cached_analyses: dict[str, tuple[Analysis, dict[str, int | None]]],
+    model_name: str,
+    preferences: dict[str, Any],
+    now: datetime,
+) -> list[RankingEntry]:
+    interests = [str(v).strip() for v in preferences.get("interests", []) if str(v).strip()]
+    exclusions = [str(v).strip() for v in preferences.get("exclusions", []) if str(v).strip()]
+    frontier_keywords = (
+        "前沿",
+        "趋势",
+        "研究",
+        "论文",
+        "基准",
+        "新模型",
+        "预测",
+        "路线图",
+        "突破",
+        "展望",
+        "arxiv",
+        "benchmark",
+        "paper",
+        "research",
+    )
+    entries: list[RankingEntry] = []
+    for raw_item in items:
+        # 确保 author_id 有稳定回退，使反馈微调对 RSS/社区信源同样生效
+        norm_author_id = raw_item.author_id or raw_item.author or raw_item.source_id
+        item = (
+            replace(raw_item, author_id=norm_author_id)
+            if norm_author_id != raw_item.author_id
+            else raw_item
+        )
+        analyzed = analyzed_map.get(item.item_id)
+        cached_pair = cached_analyses.get(item.item_id)
+        ai_low_value = False
+        if analyzed is not None:
+            storage_analysis = _to_storage_analysis(analyzed, model_name)
+            dims = dict(analyzed.dimensions.to_dict())
+            incomplete = not analyzed.dimensions.is_complete()
+            if incomplete and item.content_status != "title_only":
+                dims = rule_fallback_dimensions(item)
+            if (
+                storage_analysis.analysis_status == "ok"
+                and dims.get("long_term") == 0
+                and dims.get("utility_or_inspiration") == 0
+            ):
+                ai_low_value = True
+            reason = storage_analysis.claim or item.summary or item.title
+        elif cached_pair is not None:
+            storage_analysis, cached_dims = cached_pair
+            dims = dict(cached_dims)
+            if not dims and item.content_status != "title_only":
+                dims = rule_fallback_dimensions(item)
+            if (
+                storage_analysis.analysis_status == "ok"
+                and dims.get("long_term") == 0
+                and dims.get("utility_or_inspiration") == 0
+            ):
+                ai_low_value = True
+            reason = storage_analysis.claim or item.summary or item.title
+        else:
+            is_title_only = item.content_status == "title_only"
+            storage_analysis = Analysis(
+                item_id=item.item_id,
+                topics=["AI 协作"],
+                kind=item.content_type,
+                claim="" if is_title_only else (item.summary or item.title)[:160],
+                evidence=(
+                    []
+                    if is_title_only
+                    else [{"url": item.url, "locator": "来源原文", "basis": "firsthand"}]
+                ),
+                unknowns=(
+                    ["仅有标题，等待补抓"]
+                    if is_title_only
+                    else ["未启用模型，已按规则基础分排序"]
+                ),
+                analysis_status="pending" if is_title_only else "fallback",
+                analyzed_at=utc_now_iso(),
+            )
+            dims = {} if is_title_only else rule_fallback_dimensions(item)
+            reason = (
+                "仅有标题，等待补抓"
+                if is_title_only
+                else (item.summary or item.title)[:120]
+            )
+
+        if item.content_type == "repo" and storage_analysis.evidence:
+            normalized_evidence = [
+                {**ev, "basis": "firsthand"}
+                if isinstance(ev, dict)
+                and str(ev.get("basis", "")).lower() == "official"
+                else ev
+                for ev in storage_analysis.evidence
+            ]
+            storage_analysis = replace(storage_analysis, evidence=normalized_evidence)
+
+        match_blob = " ".join(
+            [
+                item.title,
+                item.summary,
+                item.source_name,
+                item.author,
+                storage_analysis.claim,
+                " ".join(storage_analysis.topics),
+            ]
+        )
+        excluded_kw = _match_keywords(match_blob, exclusions) if exclusions else ""
+        matched_interest = (
+            _match_keywords(match_blob, interests)
+            if (interests and not ai_low_value and not excluded_kw)
+            else ""
+        )
+        if matched_interest and item.content_status != "title_only":
+            cur_util = dims.get("utility_or_inspiration")
+            if isinstance(cur_util, int) and cur_util < 3:
+                dims["utility_or_inspiration"] = cur_util + 1
+
+        bases = {
+            str(ev.get("basis", "")).lower()
+            for ev in storage_analysis.evidence
+            if isinstance(ev, dict)
+        }
+        frontier_text = " ".join(
+            [
+                item.title,
+                storage_analysis.claim,
+                " ".join(storage_analysis.topics),
+            ]
+        ).lower()
+        is_classic = (
+            not ai_low_value
+            and not excluded_kw
+            and item.content_status != "title_only"
+            and _is_classic_aged(item, min_age_days=30, now=now)
+            and (dims.get("long_term") or 0) >= 2
+            and (dims.get("utility_or_inspiration") or 0) >= 2
+        )
+        is_frontier = (
+            not ai_low_value
+            and not excluded_kw
+            and not is_classic
+            and item.content_status != "title_only"
+            and item.content_type not in {"repo", "release"}
+            and "official" not in bases
+            and (
+                "unverified" in bases
+                or (
+                    (dims.get("novelty") or 0) >= 2
+                    and item.source_platform
+                    in {"rss", "hn", "hackernews", "v2ex", "linuxdo"}
+                    and (
+                        item.source_platform in {"hn", "hackernews"}
+                        or any(kw in frontier_text for kw in frontier_keywords)
+                    )
+                )
+            )
+        )
+
+        stage = "pending" if item.content_status == "title_only" else "main"
+        drop_stage = ""
+        drop_reason = ""
+        final_reason = reason
+        if excluded_kw:
+            stage = "rejected"
+            drop_stage = "preference_exclusion"
+            drop_reason = f"命中个人排除项: {excluded_kw}"
+            final_reason = drop_reason
+        elif ai_low_value:
+            stage = "rejected"
+            drop_stage = "ai_screen"
+            drop_reason = "AI 判定为低价值/无关水帖"
+            final_reason = drop_reason
+        elif is_classic:
+            stage = "classic"
+        elif is_frontier:
+            stage = "explore"
+
+        candidate = Candidate(
+            run_id=run_id,
+            item_id=item.item_id,
+            need_id="ai-practice",
+            score_version=cfg.version,
+            event_id=str(item.metadata.get("event_id") or item.item_id),
+            stage=stage,
+            reason=final_reason,
+            why=reason,
+            drop_stage=drop_stage,
+            drop_reason=drop_reason,
+        )
+        entries.append(
+            RankingEntry(
+                item=item,
+                analysis=storage_analysis,
+                candidate=candidate,
+                dimensions=dims,
+            )
+        )
+    return entries
 
 
 @dataclass(slots=True)
@@ -466,17 +725,26 @@ def run_radar(
 
     try:
         with RadarDatabase(resolved_db) as db:
-            _sync_sources_to_db(db, active_sources, reset_cursor=reset_cursor)
+            synced_sources = _sync_sources_to_db(db, active_sources, reset_cursor=reset_cursor)
+            runnable_sources = [src for src in synced_sources if src.state != "removed"]
+            active_source_ids = [src.source_id for src in runnable_sources]
+            removed_source_ids = {src.source_id for src in synced_sources if src.state == "removed"}
+            prefs = db.get_preferences()
+            effective_tags = (
+                profile_tags
+                or prefs.get("interests")
+                or ["AI 实用玩法", "AI 编程与 Agent", "开源工具", "前沿模型动态"]
+            )
             run_id = db.start_run(mode=mode)
             t_collect = time.monotonic()
-            print(f"[1/3] 正在采集 {len(active_sources)} 个信源...", flush=True)
+            print(f"[1/3] 正在采集 {len(runnable_sources)} 个信源...", flush=True)
             collector = SourceCollector(active_adapters, database=db)
-            batch = collector.collect(active_sources, run_id)
+            batch = collector.collect(runnable_sources, run_id)
 
             sources_ok = sum(1 for res in batch.results if res.attempt.status == "ok")
             sources_failed = sum(1 for res in batch.results if res.attempt.status != "ok")
 
-            # 合并本轮新增 + 近 lookback_hours 小时内已入库的各信源候选，避免同日重跑丢失内容
+            # 合并本轮新增 + 近 lookback_hours 小时内已入库候选 + 超过 30 天经典回顾候选
             unique_items: dict[str, UnifiedItem] = {}
             per_source_pool: dict[str, int] = {}
             per_source_pool_limit = 12
@@ -488,7 +756,7 @@ def run_radar(
                     break
             recalled = _load_recent_db_items(
                 db,
-                [src.source_id for src in active_sources],
+                active_source_ids,
                 lookback_hours=lookback_hours,
                 per_source_limit=per_source_pool_limit,
             )
@@ -501,10 +769,18 @@ def run_radar(
                     continue
                 unique_items[item.item_id] = item
                 per_source_pool[item.source_id] = per_source_pool.get(item.source_id, 0) + 1
+            now = datetime.now(timezone.utc)
+            for classic_item in db.list_classic_eligible_items(min_age_days=30, limit=60, now=now):
+                if len(unique_items) >= max_candidates:
+                    break
+                if classic_item.source_id in removed_source_ids:
+                    continue
+                if classic_item.item_id not in unique_items:
+                    unique_items[classic_item.item_id] = classic_item
             items = list(unique_items.values())
             print(
-                f"      采集完成：成功 {sources_ok}/{len(active_sources)}，"
-                f"本轮新增 {len(batch.items)} 条，合并近 {lookback_hours}h 候选共 {len(items)} 条"
+                f"      采集完成：成功 {sources_ok}/{len(runnable_sources)}，"
+                f"本轮新增 {len(batch.items)} 条，合并候选共 {len(items)} 条"
                 f"（{time.monotonic() - t_collect:.1f}s）",
                 flush=True,
             )
@@ -512,12 +788,14 @@ def run_radar(
             cached_analyses = (
                 _load_cached_analyses(db, [it.item_id for it in items], model_name=model_name)
                 if (use_llm and model_client is not None and items)
-                else {}
+                else _load_cached_analyses(
+                    db, [it.item_id for it in items], model_name="", require_brief=False
+                )
             )
             items_to_analyze = [it for it in items if it.item_id not in cached_analyses]
 
             analyzed_map: dict[str, AnalyzedItem] = {}
-            used_llm = bool(cached_analyses)
+            used_llm = bool(use_llm and model_client is not None and cached_analyses)
             if use_llm and model_client is not None and items_to_analyze:
                 llm_concurrency = _resolve_env_int("RADAR_LLM_CONCURRENCY", 4, minimum=1)
                 deep_limit = _resolve_env_int("RADAR_DEEP_LIMIT", 10, minimum=0)
@@ -537,8 +815,7 @@ def run_radar(
                 )
                 pipeline_result = pipeline.run(
                     [item.to_dict() for item in items_to_analyze],
-                    profile_tags=profile_tags
-                    or ["AI 实用玩法", "AI 编程与 Agent", "开源工具", "前沿模型动态"],
+                    profile_tags=list(effective_tags),
                 )
                 for analyzed in pipeline_result.items:
                     analyzed_map[analyzed.analysis.item_id] = analyzed
@@ -548,158 +825,30 @@ def run_radar(
                     f"（{time.monotonic() - t_llm:.1f}s）",
                     flush=True,
                 )
-            elif cached_analyses:
+            elif use_llm and model_client is not None and cached_analyses:
                 print(
                     f"[2/3] 全部 {len(cached_analyses)} 条已命中本地模型缓存，跳过重复调用",
                     flush=True,
                 )
             print("[3/3] 正在排序并写入本地数据库...", flush=True)
 
-            entries: list[RankingEntry] = []
-            for item in items:
-                analyzed = analyzed_map.get(item.item_id)
-                cached_pair = cached_analyses.get(item.item_id)
-                ai_low_value = False
-                if analyzed is not None:
-                    storage_analysis = _to_storage_analysis(analyzed, model_name)
-                    dims = analyzed.dimensions.to_dict()
-                    incomplete = not analyzed.dimensions.is_complete()
-                    if incomplete and item.content_status != "title_only":
-                        dims = rule_fallback_dimensions(item)
-                    if (
-                        storage_analysis.analysis_status == "ok"
-                        and dims.get("long_term") == 0
-                        and dims.get("utility_or_inspiration") == 0
-                    ):
-                        ai_low_value = True
-                    reason = storage_analysis.claim or item.summary or item.title
-                elif cached_pair is not None:
-                    storage_analysis, dims = cached_pair
-                    if not dims and item.content_status != "title_only":
-                        dims = rule_fallback_dimensions(item)
-                    if (
-                        storage_analysis.analysis_status == "ok"
-                        and dims.get("long_term") == 0
-                        and dims.get("utility_or_inspiration") == 0
-                    ):
-                        ai_low_value = True
-                    reason = storage_analysis.claim or item.summary or item.title
-                else:
-                    is_title_only = item.content_status == "title_only"
-                    storage_analysis = Analysis(
-                        item_id=item.item_id,
-                        topics=["AI 协作"],
-                        kind=item.content_type,
-                        claim="" if is_title_only else (item.summary or item.title)[:160],
-                        evidence=(
-                            []
-                            if is_title_only
-                            else [{"url": item.url, "locator": "来源原文", "basis": "firsthand"}]
-                        ),
-                        unknowns=(
-                            ["仅有标题，等待补抓"]
-                            if is_title_only
-                            else ["未启用模型，已按规则基础分排序"]
-                        ),
-                        analysis_status="pending" if is_title_only else "fallback",
-                        analyzed_at=utc_now_iso(),
-                    )
-                    dims = {} if is_title_only else rule_fallback_dimensions(item)
-                    reason = (
-                        "仅有标题，等待补抓"
-                        if is_title_only
-                        else (item.summary or item.title)[:120]
-                    )
-
-                if item.content_type == "repo" and storage_analysis.evidence:
-                    normalized_evidence = [
-                        {**ev, "basis": "firsthand"}
-                        if isinstance(ev, dict)
-                        and str(ev.get("basis", "")).lower() == "official"
-                        else ev
-                        for ev in storage_analysis.evidence
-                    ]
-                    storage_analysis = replace(storage_analysis, evidence=normalized_evidence)
-
-                bases = {
-                    str(ev.get("basis", "")).lower()
-                    for ev in storage_analysis.evidence
-                    if isinstance(ev, dict)
-                }
-                frontier_text = " ".join(
-                    [
-                        item.title,
-                        storage_analysis.claim,
-                        " ".join(storage_analysis.topics),
-                    ]
-                ).lower()
-                frontier_keywords = (
-                    "前沿",
-                    "趋势",
-                    "研究",
-                    "论文",
-                    "基准",
-                    "新模型",
-                    "预测",
-                    "路线图",
-                    "突破",
-                    "展望",
-                    "arxiv",
-                    "benchmark",
-                    "paper",
-                    "research",
-                )
-                is_frontier = (
-                    not ai_low_value
-                    and item.content_status != "title_only"
-                    and item.content_type not in {"repo", "release"}
-                    and "official" not in bases
-                    and (
-                        "unverified" in bases
-                        or (
-                            dims.get("novelty", 0) >= 2
-                            and item.source_platform
-                            in {"rss", "hn", "hackernews", "v2ex", "linuxdo"}
-                            and (
-                                item.source_platform in {"hn", "hackernews"}
-                                or any(kw in frontier_text for kw in frontier_keywords)
-                            )
-                        )
-                    )
-                )
-
-                stage = "pending" if item.content_status == "title_only" else "main"
-                if ai_low_value:
-                    stage = "rejected"
-                elif is_frontier:
-                    stage = "explore"
-                candidate = Candidate(
-                    run_id=run_id,
-                    item_id=item.item_id,
-                    need_id="ai-practice",
-                    score_version=cfg.version,
-                    event_id=str(item.metadata.get("event_id") or item.item_id),
-                    stage=stage,
-                    reason="AI 判定为低价值/无关水帖" if ai_low_value else reason,
-                    why=reason,
-                    drop_stage="ai_screen" if ai_low_value else "",
-                    drop_reason="AI 判定为低价值/无关水帖" if ai_low_value else "",
-                )
-                entries.append(
-                    RankingEntry(
-                        item=item,
-                        analysis=storage_analysis,
-                        candidate=candidate,
-                        dimensions=dims,
-                    )
-                )
+            entries = _build_ranking_entries(
+                items,
+                run_id=run_id,
+                cfg=cfg,
+                analyzed_map=analyzed_map,
+                cached_analyses=cached_analyses,
+                model_name=model_name,
+                preferences=prefs,
+                now=now,
+            )
 
             feedback_records = _load_recent_feedback_records(db)
             ranked = rank_candidates(
                 entries,
                 feedback_records=feedback_records,
                 config=cfg,
-                now=datetime.now(timezone.utc),
+                now=now,
             )
             buckets = (
                 ranked.today,
@@ -741,6 +890,100 @@ def run_radar(
     finally:
         if owned_client and model_client is not None:
             model_client.close()
+
+
+def rerank_from_db(
+    db: RadarDatabase,
+    *,
+    daily_path: str | Path = DEFAULT_DAILY_PATH,
+    ranking_config: RankingConfig | None = None,
+    lookback_hours: int = 72,
+    now: datetime | None = None,
+) -> RadarRunSummary | None:
+    """基于 SQLite 已有结构化分析结果与最新偏好/反馈重排，不触发任何模型调用。"""
+    all_sources = db.list_sources()
+    removed_ids = {src.source_id for src in all_sources if src.state == "removed"}
+    active_ids = [src.source_id for src in all_sources if src.state != "removed"]
+
+    ref_now = now or datetime.now(timezone.utc)
+    unique_items: dict[str, UnifiedItem] = {}
+
+    # 1) 召回最近一次 run 的非移除信源条目，保证偏好变更立即作用于当前榜单
+    latest_run = db._connection.execute(
+        "SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1"
+    ).fetchone()
+    if latest_run is not None:
+        for cand in db.list_candidates(str(latest_run["run_id"])):
+            item = db.get_item(cand.item_id)
+            if item is not None and item.source_id not in removed_ids:
+                unique_items[item.item_id] = item
+
+    # 2) 补齐近 lookback_hours 小时内的活跃信源条目
+    for item in _load_recent_db_items(db, active_ids, lookback_hours=lookback_hours):
+        if item.item_id not in unique_items:
+            unique_items[item.item_id] = item
+
+    # 3) 主动纳入超过 30 天的历史优质候选，供经典回顾筛选
+    for classic_item in db.list_classic_eligible_items(min_age_days=30, limit=60, now=ref_now):
+        if classic_item.source_id in removed_ids:
+            continue
+        if classic_item.item_id not in unique_items:
+            unique_items[classic_item.item_id] = classic_item
+
+    items = list(unique_items.values())
+    if not items:
+        return None
+
+    today_limit = _resolve_today_limit(None)
+    cfg = ranking_config or RankingConfig(
+        today_limit=today_limit,
+        explore_max=max(4, today_limit // 4),
+        max_per_source=max(4, today_limit // 3),
+    )
+    prefs = db.get_preferences()
+    cached_analyses = _load_cached_analyses(
+        db,
+        [it.item_id for it in items],
+        model_name="",
+        require_brief=False,
+    )
+    run_id = db.start_run(mode="refresh")
+    entries = _build_ranking_entries(
+        items,
+        run_id=run_id,
+        cfg=cfg,
+        analyzed_map={},
+        cached_analyses=cached_analyses,
+        model_name="",
+        preferences=prefs,
+        now=ref_now,
+    )
+    feedback_records = _load_recent_feedback_records(db)
+    ranked = rank_candidates(
+        entries,
+        feedback_records=feedback_records,
+        config=cfg,
+        now=ref_now,
+    )
+    for bucket in (ranked.today, ranked.classic, ranked.pending, ranked.rejected, ranked.folded):
+        for ranked_item in bucket:
+            db.save_case(ranked_item.item, ranked_item.candidate, ranked_item.analysis)
+
+    resolved_daily = Path(daily_path)
+    db.commit_run(run_id, resolved_daily, status="ok")
+    return RadarRunSummary(
+        run_id=run_id,
+        db_path=Path(db.path),
+        daily_path=resolved_daily,
+        sources_ok=len(active_ids),
+        sources_failed=0,
+        collected_count=len(items),
+        today_count=len(ranked.today),
+        classic_count=len(ranked.classic),
+        pending_count=len(ranked.pending),
+        rejected_count=len(ranked.rejected),
+        used_llm=False,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:

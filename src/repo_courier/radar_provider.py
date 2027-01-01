@@ -44,9 +44,20 @@ class SqliteFeedProvider:
 
     simulated = False
 
-    def __init__(self, db: RadarDatabase, *, run_id: str | None = None) -> None:
+    def __init__(
+        self,
+        db: RadarDatabase,
+        *,
+        run_id: str | None = None,
+        daily_path: Path | None = None,
+    ) -> None:
         self.db = db
         self.run_id = run_id
+        self.daily_path = daily_path or (
+            Path(db.path).parent / "daily.json"
+            if db.path != ":memory:"
+            else Path("data/daily.json")
+        )
 
     def feed(self, view: str) -> dict[str, Any]:
         try:
@@ -59,7 +70,14 @@ class SqliteFeedProvider:
         return data
 
     def sources(self) -> list[dict[str, Any]]:
-        return [_source_to_api_dict(source) for source in self.db.list_sources()]
+        result = []
+        for source in self.db.list_sources():
+            row = _source_to_api_dict(source)
+            if "note" in source.config:
+                row["note"] = source.config["note"]
+            row["updated_at"] = source.updated_at
+            result.append(row)
+        return result
 
 
 def create_sqlite_radar_router(
@@ -67,9 +85,14 @@ def create_sqlite_radar_router(
     *,
     run_id: str | None = None,
     state_path: Path | None = None,
+    daily_path: Path | None = None,
 ) -> APIRouter:
+    from .web_service import resolve_state_path
+
     database = db or RadarDatabase(resolve_db_path())
-    provider = SqliteFeedProvider(database, run_id=run_id)
+    migration_source = state_path if state_path is not None else resolve_state_path()
+    database.migrate_state_json(migration_source)
+    provider = SqliteFeedProvider(database, run_id=run_id, daily_path=daily_path)
     return create_radar_router(provider=provider, state_path=state_path)
 
 
