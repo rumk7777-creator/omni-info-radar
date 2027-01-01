@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -182,6 +183,7 @@ class RadarState:
             "impressions": {},
             "sources": {},
             "runs": {},
+            "preferences": {},
         }
         if self.path is not None and self.path.is_file():
             try:
@@ -254,6 +256,36 @@ class RunRequest(BaseModel):
     date_from: date | None = None
     date_to: date | None = None
     sources: list[str] | None = Field(default=None, max_length=30)
+
+
+class PreferencesUpdate(BaseModel):
+    """阅读偏好（契约扩展，待 INT-02 定版）：只改显式给出的字段。"""
+
+    interests: list[str] | None = Field(default=None, max_length=12)
+    exclusions: list[str] | None = Field(default=None, max_length=12)
+    compact: bool | None = None
+
+    @field_validator("interests", "exclusions")
+    @classmethod
+    def clean_terms(cls, values: list[str] | None) -> list[str] | None:
+        if values is None:
+            return None
+        cleaned: list[str] = []
+        for raw_value in values:
+            value = re.sub(r"\s+", " ", raw_value).strip()[:40]
+            if value and value.lower() not in {item.lower() for item in cleaned}:
+                cleaned.append(value)
+        return cleaned
+
+
+def _public_preferences(record: dict[str, Any], simulated: bool) -> dict[str, Any]:
+    return {
+        "interests": list(record.get("interests", [])),
+        "exclusions": list(record.get("exclusions", [])),
+        "compact": bool(record.get("compact", False)),
+        "updated_at": record.get("updated_at"),
+        "simulated": simulated,
+    }
 
 
 def _item_date(item: dict[str, Any]) -> date | None:
@@ -518,6 +550,30 @@ def create_radar_router(
             snapshot = {**record, "items": list(record["items"])}
         return public_run(snapshot, deduplicated=False)
 
+    # ---- 契约扩展：阅读偏好持久化（web_service 自有，待 INT-02 定版后并入正式契约） ----
+    @router.get("/preferences")
+    def get_preferences() -> dict[str, Any]:
+        with state.lock:
+            record = dict(state._data["preferences"])
+        return _public_preferences(record, simulated)
+
+    @router.put("/preferences")
+    def put_preferences(body: PreferencesUpdate) -> dict[str, Any]:
+        fields = body.model_fields_set
+        if not fields:
+            raise HTTPException(status_code=400, detail="至少提供一个要修改的字段")
+        with state.lock:
+            record = state._data["preferences"]
+            for key in ("interests", "exclusions"):
+                if key in fields and getattr(body, key) is not None:
+                    record[key] = getattr(body, key)
+            if "compact" in fields and body.compact is not None:
+                record["compact"] = body.compact
+            record["updated_at"] = utc_now()
+            state.commit_locked()
+            snapshot = dict(record)
+        return _public_preferences(snapshot, simulated)
+
     return router
 
 
@@ -529,6 +585,7 @@ __all__ = [
     "ImpressionBatch",
     "ImpressionIn",
     "MockPackProvider",
+    "PreferencesUpdate",
     "RadarState",
     "RunRequest",
     "SourceUpdate",

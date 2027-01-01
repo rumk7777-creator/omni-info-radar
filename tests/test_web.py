@@ -538,13 +538,19 @@ def test_stream_preview_reports_request_scoped_wechat_key_without_exposing_it(
 def test_web_home_health_and_options_are_available() -> None:
     app = web.create_app()
     home = request(app, "GET", "/")
+    preview = request(app, "GET", "/preview")
     health = request(app, "GET", "/health")
     options = request(app, "GET", "/api/options")
 
+    # WEB-03：根入口是阅读页；旧"七个技术频道"配置页迁到 /preview，内容与能力保持不变。
     assert home.status_code == 200
-    assert "七个技术频道" in home.text
-    assert 'id="language-toggle"' in home.text
-    assert "github.com/datawhalechina/omni-info-radar" in home.text
+    assert "个人情报雷达" in home.text
+    assert 'id="app"' in home.text
+    assert "/assets/radar-dialogs.js" in home.text
+    assert preview.status_code == 200
+    assert "七个技术频道" in preview.text
+    assert 'id="language-toggle"' in preview.text
+    assert "github.com/datawhalechina/omni-info-radar" in preview.text
     assert health.json() == {"status": "ok"}
     assert {source["id"] for source in options.json()["sources"]} == {
         "github",
