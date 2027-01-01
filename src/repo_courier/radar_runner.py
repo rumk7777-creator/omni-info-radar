@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import sys
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -20,7 +21,7 @@ from pathlib import Path
 import yaml
 
 from .analysis.contracts import AnalyzedItem
-from .analysis.pipeline import AnalysisPipeline
+from .analysis.pipeline import AnalysisPipeline, PipelineConfig
 from .candidates import Analysis, Candidate, Source, UnifiedItem, utc_now_iso
 from .config import RepoLlmConfig
 from .database import RadarDatabase
@@ -174,7 +175,8 @@ def build_model_client_from_env() -> tuple[ModelClient | None, str]:
         model=model,
         timeout_seconds=60.0,
     )
-    return ModelClient(cfg, max_retries=1), model
+    concurrency = _resolve_env_int("RADAR_LLM_CONCURRENCY", 4, minimum=1)
+    return ModelClient(cfg, max_retries=1, max_concurrency=concurrency), model
 
 
 def rule_fallback_dimensions(item: UnifiedItem) -> dict[str, int]:
@@ -299,6 +301,8 @@ def run_radar(
     try:
         with RadarDatabase(resolved_db) as db:
             run_id = db.start_run(mode=mode)
+            t_collect = time.monotonic()
+            print(f"[1/3] 正在采集 {len(active_sources)} 个信源...", flush=True)
             collector = SourceCollector(active_adapters, database=db)
             batch = collector.collect(active_sources, run_id)
 
@@ -313,11 +317,30 @@ def run_radar(
                 if len(unique_items) >= max_candidates:
                     break
             items = list(unique_items.values())
+            print(
+                f"      采集完成：成功 {sources_ok}/{len(active_sources)}，"
+                f"去重后 {len(items)} 条（{time.monotonic() - t_collect:.1f}s）",
+                flush=True,
+            )
 
             analyzed_map: dict[str, AnalyzedItem] = {}
             used_llm = False
             if use_llm and model_client is not None and items:
-                pipeline = AnalysisPipeline(model_client, model_name=model_name)
+                llm_concurrency = _resolve_env_int("RADAR_LLM_CONCURRENCY", 4, minimum=1)
+                deep_limit = _resolve_env_int("RADAR_DEEP_LIMIT", 10, minimum=0)
+                t_llm = time.monotonic()
+                print(
+                    f"[2/3] 正在模型粗筛与精析（{len(items)} 条，并发 {llm_concurrency}，"
+                    f"深度精析上限 {deep_limit}）...",
+                    flush=True,
+                )
+                pipeline_cfg = PipelineConfig(
+                    concurrency=llm_concurrency,
+                    deep_per_day=deep_limit,
+                )
+                pipeline = AnalysisPipeline(
+                    model_client, config=pipeline_cfg, model_name=model_name
+                )
                 pipeline_result = pipeline.run(
                     [item.to_dict() for item in items],
                     profile_tags=profile_tags
@@ -326,6 +349,12 @@ def run_radar(
                 for analyzed in pipeline_result.items:
                     analyzed_map[analyzed.analysis.item_id] = analyzed
                 used_llm = True
+                print(
+                    f"      模型完成：调用 {pipeline_result.usage.model_calls} 次"
+                    f"（{time.monotonic() - t_llm:.1f}s）",
+                    flush=True,
+                )
+            print("[3/3] 正在排序并写入本地数据库...", flush=True)
 
             entries: list[RankingEntry] = []
             for item in items:
@@ -466,16 +495,21 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_env_int(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        logger.warning("忽略无效的 %s=%r，回退默认值 %d", name, raw, default)
+        return default
+
+
 def _resolve_today_limit(cli_limit: int | None) -> int:
     if cli_limit is not None:
         return max(1, int(cli_limit))
-    raw = os.getenv("RADAR_TODAY_LIMIT", "").strip()
-    if raw:
-        try:
-            return max(1, int(raw))
-        except ValueError:
-            logger.warning("忽略无效的 RADAR_TODAY_LIMIT=%r，回退默认值 10", raw)
-    return 10
+    return _resolve_env_int("RADAR_TODAY_LIMIT", 10, minimum=1)
 
 
 def main(argv: list[str] | None = None) -> int:

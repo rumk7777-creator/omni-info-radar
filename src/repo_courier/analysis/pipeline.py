@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -215,6 +216,7 @@ class AnalysisPipeline:
             to_screen.append(item)
 
         batch_size = max(1, self._config.batch_size)
+        scheduled_batches: list[list[Mapping[str, Any]]] = []
         for start in range(0, len(to_screen), batch_size):
             batch = to_screen[start : start + batch_size]
             if not self._model_ready:
@@ -226,10 +228,27 @@ class AnalysisPipeline:
                 usage.fallbacks += len(to_screen) - start
                 results.extend(self._fallback_all(to_screen[start:]))
                 break
+            scheduled_batches.append(batch)
 
-            batch_results, batch_stats = self._screen_one_batch(
-                batch, profile_tags, profile_version
-            )
+        workers = (
+            max(1, min(self._config.concurrency, len(scheduled_batches)))
+            if scheduled_batches
+            else 1
+        )
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [
+                    pool.submit(self._screen_one_batch, batch, profile_tags, profile_version)
+                    for batch in scheduled_batches
+                ]
+                batch_outputs = [future.result() for future in futures]
+        else:
+            batch_outputs = [
+                self._screen_one_batch(batch, profile_tags, profile_version)
+                for batch in scheduled_batches
+            ]
+
+        for batch_results, batch_stats in batch_outputs:
             usage.model_calls += batch_stats.model_calls
             usage.input_tokens += batch_stats.input_tokens
             usage.output_tokens += batch_stats.output_tokens
@@ -246,51 +265,76 @@ class AnalysisPipeline:
         profile_version: str | None = None,
         usage: UsageStats | None = None,
     ) -> list[AnalyzedItem]:
-        """对可精析条目做证据精析（上限 ``deep_per_day``），失败保留粗筛结果。"""
+        """对可精析条目并发做证据精析（上限 ``deep_per_day``），跳过低价值水帖。"""
         usage = usage or UsageStats()
-        refined: list[AnalyzedItem] = []
+        refined: list[AnalyzedItem] = list(analyzed)
         deep_count = 0
-        for entry in analyzed:
+        pending_jobs: list[tuple[int, str, AnalyzedItem, list[dict[str, str]]]] = []
+        for idx, entry in enumerate(analyzed):
             item = entry.item
+            is_low_value = (
+                entry.dimensions.long_term == 0
+                and entry.dimensions.utility_or_inspiration == 0
+            )
             if (
                 deep_count >= self._config.deep_per_day
                 or entry.analysis.analysis_status != "ok"
                 or item.get("content_status") == "title_only"
+                or is_low_value
             ):
-                refined.append(entry)
                 continue
 
             key = self._cache_key_for(item, profile_version, deep=True)
             if self._cache.has(key):
                 usage.cache_hits += 1
-                refined.append(self._from_cached(item, self._cache.get(key)))
+                refined[idx] = self._from_cached(item, self._cache.get(key))
                 continue
 
             if not self._model_ready:
                 usage.fallbacks += 1
-                refined.append(entry)
                 deep_count += 1
                 continue
 
             messages = build_deep_messages(item, profile_tags)
             if not self._reserve_deep(messages):
                 usage.budget_stops += 1
-                refined.append(entry)
                 deep_count += 1
                 continue
 
-            new_entry, output_tokens, ok = self._deep_one_item(entry, messages)
+            pending_jobs.append((idx, key, entry, messages))
+            deep_count += 1
+
+        if not pending_jobs:
+            return refined
+
+        workers = max(1, min(self._config.concurrency, len(pending_jobs)))
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [
+                    (idx, key, entry, messages, pool.submit(self._deep_one_item, entry, messages))
+                    for idx, key, entry, messages in pending_jobs
+                ]
+                completed = [
+                    (idx, key, entry, messages, future.result())
+                    for idx, key, entry, messages, future in futures
+                ]
+        else:
+            completed = [
+                (idx, key, entry, messages, self._deep_one_item(entry, messages))
+                for idx, key, entry, messages in pending_jobs
+            ]
+
+        for idx, key, entry, messages, (new_entry, output_tokens, ok) in completed:
             usage.model_calls += 1
             usage.input_tokens += estimate_tokens(_messages_text(messages))
             usage.output_tokens += output_tokens
             if ok:
                 usage.deep_analyzed += 1
                 self._cache.set(key, (new_entry.analysis, new_entry.dimensions))
-                refined.append(new_entry)
+                refined[idx] = new_entry
             else:
                 usage.fallbacks += 1
-                refined.append(entry)
-            deep_count += 1
+                refined[idx] = entry
         return refined
 
     # ------------------------------------------------------------------

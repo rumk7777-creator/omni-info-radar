@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from ..candidates import Source, UnifiedItem, stable_item_id, utc_now_iso
@@ -126,9 +127,9 @@ class LinuxDoAdapter(SourceAdapter):
         min_likes = max(0, int(source.config.get("min_likes", 0)))
         min_posts = max(0, int(source.config.get("min_posts", 0)))
         fetch_detail_limit = max(0, int(source.config.get("fetch_detail_limit", 0)))
-        detail_fetched = 0
         collected_at = utc_now_iso()
 
+        selected: list[tuple[dict[str, Any], str, str]] = []
         for topic in topics:
             if not isinstance(topic, dict):
                 continue
@@ -137,15 +138,37 @@ class LinuxDoAdapter(SourceAdapter):
             if not topic_id or not title:
                 continue
             seen_ids.append(topic_id)
-            if topic_id in previous_ids or len(items) >= limit:
+            if topic_id in previous_ids or len(selected) >= limit:
                 continue
-
             posts_count = int(topic.get("posts_count") or 0)
-            views = int(topic.get("views") or 0)
             like_count = int(topic.get("like_count") or 0)
             if like_count < min_likes or posts_count < min_posts:
                 continue
+            selected.append((topic, topic_id, title))
 
+        detail_texts: dict[str, str] = {}
+        detail_ids = [topic_id for _, topic_id, _ in selected[:fetch_detail_limit]]
+        if detail_ids:
+            def _fetch_one(tid: str) -> tuple[str, str]:
+                try:
+                    detail_payload = self._fetcher(f"https://linux.do/t/{tid}.json", proxy)
+                    return tid, _extract_topic_detail_text(detail_payload)
+                except Exception:
+                    return tid, ""
+
+            workers = min(4, len(detail_ids))
+            if workers > 1:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    for tid, text in pool.map(_fetch_one, detail_ids):
+                        detail_texts[tid] = text
+            else:
+                tid, text = _fetch_one(detail_ids[0])
+                detail_texts[tid] = text
+
+        for topic, topic_id, title in selected:
+            posts_count = int(topic.get("posts_count") or 0)
+            views = int(topic.get("views") or 0)
+            like_count = int(topic.get("like_count") or 0)
             slug = str(topic.get("slug") or "topic").strip()
             topic_url = f"https://linux.do/t/{slug}/{topic_id}"
             excerpt = clean_html(str(topic.get("excerpt") or ""))
@@ -156,15 +179,7 @@ class LinuxDoAdapter(SourceAdapter):
             )
             meta_summary = f"{posts_count} 条回复 · {views} 次浏览 · {like_count} 赞"
 
-            detail_text = ""
-            if detail_fetched < fetch_detail_limit:
-                detail_fetched += 1
-                try:
-                    detail_payload = self._fetcher(f"https://linux.do/t/{topic_id}.json", proxy)
-                    detail_text = _extract_topic_detail_text(detail_payload)
-                except Exception:
-                    detail_text = ""
-
+            detail_text = detail_texts.get(topic_id, "")
             if detail_text:
                 content = detail_text
                 summary = (excerpt or detail_text)[:220]
