@@ -24,6 +24,7 @@ def request(app, method: str, path: str, **kwargs) -> httpx.Response:
 def state_path(tmp_path, monkeypatch) -> Path:
     path = tmp_path / "radar_state.json"
     monkeypatch.setenv("RADAR_WEB_STATE_PATH", str(path))
+    monkeypatch.delenv("RADAR_API_MODE", raising=False)
     return path
 
 
