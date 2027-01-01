@@ -78,6 +78,15 @@ def default_radar_sources() -> list[Source]:
             config={"limit": 15, "discovered_via": "MU-02 实测验证"},
         ),
         Source(
+            source_id="wechat-khazix",
+            platform="rss",
+            name="数字生命卡兹克",
+            url="https://wechat2rss.bestblogs.dev/feed/ff621c3e98d6ae6fceb3397e57441ffc6ea3c17f.xml",
+            state="core",
+            use_proxy=True,
+            config={"limit": 12, "discovered_via": "BestBlogs 公开公众号 RSS 实测验证"},
+        ),
+        Source(
             source_id="hn-frontpage",
             platform="rss",
             name="Hacker News Frontpage",
