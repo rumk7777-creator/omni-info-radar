@@ -24,8 +24,8 @@ from .web_service import create_radar_router
 logger = logging.getLogger(__name__)
 
 ASSET_DIR = Path(__file__).with_name("web_assets")
-# Radar V1 本地接口（/api/radar/v1）：mock=挂载模拟样本实现，off=不挂载（前端回退到静态样本）。
-RADAR_API_MODES = ("mock", "off")
+# Radar V1 本地接口（/api/radar/v1）：mock=模拟样本，sqlite=SQLite 真实数据层，off=不挂载。
+RADAR_API_MODES = ("mock", "sqlite", "off")
 DEFAULT_AI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_AI_ENDPOINT = f"{DEFAULT_AI_BASE_URL}/chat/completions"
 OFFICIAL_AI_BASE_URLS = (
@@ -502,9 +502,14 @@ def create_app() -> FastAPI:
         10, int(os.getenv("REPO_COURIER_WEB_CHANNEL_TIMEOUT_SECONDS", "60"))
     )
     application.mount("/assets", StaticFiles(directory=ASSET_DIR), name="assets")
-    # 公共路由的最终注册由 INT-02 收口；这里只挂载 web_service 的独立 router，便于整体替换。
-    if radar_api_mode() == "mock":
+    # INT-02 收口：支持 mock（默认）、sqlite（真实数据层）与 off 三种模式。
+    mode = radar_api_mode()
+    if mode == "mock":
         application.include_router(create_radar_router())
+    elif mode == "sqlite":
+        from .radar_provider import create_sqlite_radar_router
+
+        application.include_router(create_sqlite_radar_router())
 
     @application.exception_handler(RequestValidationError)
     async def validation_error_handler(

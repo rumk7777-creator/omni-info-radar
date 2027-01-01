@@ -40,7 +40,7 @@ repo-courier-web = "repo_courier.web:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-repo_courier = ["web_assets/*.html", "web_assets/*.css", "web_assets/*.js"]
+repo_courier = ["web_assets/*.html", "web_assets/*.css", "web_assets/*.js", "web_assets/mock/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -155,7 +155,7 @@ class AnalysisPipeline:
         self._model_client = model_client
         self._config = config or PipelineConfig()
         self._budget = budget or BudgetGate(self._config.budget)
-        self._cache = cache or AnalysisCache()
+        self._cache = cache if cache is not None else AnalysisCache()
         self._model_name = model_name
         self._model_ready = model_ready
 
