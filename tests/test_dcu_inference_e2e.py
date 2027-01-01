@@ -27,7 +27,7 @@ from repo_courier.dcu_inference import (
 from repo_courier.llm_client import LlmResult
 from repo_courier.radar_runner import run_radar
 from repo_courier.ranking import RankingConfig
-from repo_courier.sources import AdapterResult
+from repo_courier.sources.base import RawFetch, SourceAdapter
 
 
 def _https_url(host: str, path: str) -> str:
@@ -49,6 +49,7 @@ def _make_item(
         source_platform=platform,
         source_id=source_id,
         source_name=f"Source {source_id}",
+        collector="test_rss",
         content_type="post",
         content_status=content_status,
         title=title,
@@ -62,13 +63,16 @@ def _make_item(
     )
 
 
-class _StubAdapter:
+class _StubAdapter(SourceAdapter):
+    collector = "test_adapter"
+    capability = "fulltext"
+
     def __init__(self, items: list[UnifiedItem]) -> None:
         self._items = items
 
-    def fetch(self, source: Source, cursor: str = "") -> AdapterResult:
+    def fetch(self, source: Source, cursor: str = "") -> RawFetch:
         matched = [it for it in self._items if it.source_id == source.source_id]
-        return AdapterResult(items=matched, next_cursor=cursor)
+        return RawFetch(items=matched, next_cursor=cursor)
 
 
 class _RecordingModelClient:
