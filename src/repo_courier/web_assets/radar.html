@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="Omni Info Radar 今日精选：可追溯的 AI 及延伸领域情报筛选，本地匿名 Web，默认仅本机访问。" />
+    <title>Omni Info Radar · 今日精选</title>
+    <link rel="stylesheet" href="/assets/radar.css" />
+    <script src="/assets/radar-core.js" defer></script>
+    <script src="/assets/radar.js" defer></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#radar-main">跳到正文</a>
+
+    <header class="radar-header">
+      <a class="brand" href="/radar" aria-label="Omni Info Radar 首页">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-copy"><strong>Omni Info Radar</strong><small>radar.v1 · 本地匿名</small></span>
+      </a>
+      <nav class="view-tabs" aria-label="视图切换">
+        <a href="#view=today" data-view="today">今日精选</a>
+        <a href="#view=classic" data-view="classic">经典回顾</a>
+        <a href="#view=sources" data-view="sources">观察名单</a>
+        <a href="#view=investigate" data-view="investigate">临时调查</a>
+      </nav>
+      <div class="header-actions">
+        <a class="ghost-link" href="/">旧预览 ↗</a>
+      </div>
+    </header>
+
+    <main id="radar-main" class="radar-main">
+      <div id="mode-banner" class="mode-banner" role="status" hidden>
+        <strong>模拟数据</strong>
+        <span id="mode-banner-text"></span>
+      </div>
+      <div id="failure-banner" class="failure-banner" role="status" hidden>
+        <div class="failure-copy">
+          <strong id="failure-title"></strong>
+          <ul id="failure-list"></ul>
+          <p class="failure-note">失败来源本轮无数据，不影响其他来源；空响应不会记为作者低质量。</p>
+        </div>
+        <button id="failure-dismiss" type="button" class="ghost-button">知道了</button>
+      </div>
+      <div id="error-banner" class="error-banner" role="alert" hidden></div>
+
+      <section id="feed-panel" class="panel" aria-labelledby="feed-title">
+        <div class="feed-toolbar">
+          <div class="toolbar-heading">
+            <p class="eyebrow" id="feed-eyebrow">TODAY'S PICKS</p>
+            <h1 id="feed-title">今日精选</h1>
+            <p id="feed-summary" class="feed-summary"></p>
+          </div>
+          <div class="toolbar-actions">
+            <div id="mode-toggle" class="mode-toggle" role="group" aria-label="浏览方式">
+              <button type="button" data-mode="item" aria-pressed="true">按条</button>
+              <button type="button" data-mode="event" aria-pressed="false">按事件</button>
+            </div>
+            <button id="refresh-button" type="button" class="ghost-button">刷新</button>
+          </div>
+        </div>
+        <div id="filter-bar" class="filter-bar" role="group" aria-label="内容筛选"></div>
+        <div id="topic-bar" class="topic-bar" role="group" aria-label="专题" hidden></div>
+        <div id="loading-state" class="loading-state" role="status" hidden>正在读取…</div>
+        <div id="feed-list" class="feed-list"></div>
+        <div id="empty-state" class="empty-state" hidden>
+          <span class="empty-mark" aria-hidden="true">∅</span>
+          <h2 id="empty-title">当前筛选下没有符合条件的内容</h2>
+          <p id="empty-description">可以换一个筛选，或清除筛选查看全部。首页空位允许留空，不会用低分内容填充。</p>
+          <button id="empty-reset" type="button" class="primary-button">清除筛选</button>
+        </div>
+      </section>
+
+      <section id="sources-panel" class="panel" aria-labelledby="sources-title" hidden>
+        <div class="panel-heading">
+          <p class="eyebrow">WATCH LIST</p>
+          <h1 id="sources-title">观察名单</h1>
+          <p id="sources-summary" class="feed-summary"></p>
+          <p class="panel-note">每周最多推 10 位候选：选「核心」进入长期信源，「继续观察」保留观察，「移除」停止跟踪。只在本地跟踪，不在平台执行关注；自动推断均可撤销。</p>
+        </div>
+        <div id="sources-list" class="sources-list"></div>
+        <div id="sources-empty" class="empty-state" hidden>
+          <span class="empty-mark" aria-hidden="true">∅</span>
+          <h2>观察名单为空</h2>
+          <p>反向发现的新作者会先进这里，等待你选择。</p>
+        </div>
+      </section>
+
+      <section id="investigate-panel" class="panel" aria-labelledby="investigate-title" hidden>
+        <div class="panel-heading">
+          <p class="eyebrow">AD-HOC INVESTIGATION</p>
+          <h1 id="investigate-title">临时调查</h1>
+          <p class="panel-note">独立 run_id，与日常采集共用预算；不改变长期偏好。默认日期范围为近 30 天。</p>
+        </div>
+        <form id="investigate-form" class="investigate-form">
+          <label class="field field-wide" for="investigate-topic">题目
+            <input id="investigate-topic" name="topic" maxlength="120" required placeholder="例如：批量对照模式的使用案例" />
+          </label>
+          <div class="date-row">
+            <label class="field" for="investigate-from">开始日期 <input id="investigate-from" name="date_from" type="date" /></label>
+            <label class="field" for="investigate-to">结束日期 <input id="investigate-to" name="date_to" type="date" /></label>
+            <small>默认近 30 天</small>
+          </div>
+          <fieldset class="field field-wide">
+            <legend>来源（默认全部）</legend>
+            <div id="investigate-sources" class="source-picker"></div>
+          </fieldset>
+          <div class="submit-row">
+            <button id="investigate-submit" type="submit" class="primary-button">开始调查</button>
+            <p id="investigate-form-error" class="form-error" role="alert" hidden></p>
+          </div>
+        </form>
+        <div id="investigate-status" class="run-status" role="status"></div>
+        <div id="investigate-results" class="feed-list"></div>
+      </section>
+    </main>
+
+    <footer class="radar-footer">
+      <p><kbd>A</kbd>–<kbd>E</kbd> 评分 · <kbd>S</kbd> 收藏 · <kbd>Z</kbd> 撤销 · 作用于当前卡片（焦点所在或视口首条）</p>
+      <p>反馈中的「收藏」与「评价」完全独立；撤销恢复前值。本页默认仅本机访问，不要求登录。</p>
+    </footer>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  </body>
+</html>
