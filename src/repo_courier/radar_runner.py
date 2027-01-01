@@ -1,0 +1,477 @@
+"""Radar V1 真实采集 → 分析/降级 → S3 排序 → SQLite 持久化与 daily.json 导出入口。
+
+支持无模型 Key 时按规则基础分降级实跑，也支持配置 OpenAI 兼容模型后走完整
+``AnalysisPipeline`` 精析；运行结果写入 ``data/radar.db`` 后可直接通过
+``RADAR_API_MODE=sqlite`` 在本地新版阅读页查看。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+import yaml
+
+from .analysis.contracts import AnalyzedItem
+from .analysis.pipeline import AnalysisPipeline
+from .candidates import Analysis, Candidate, Source, UnifiedItem, utc_now_iso
+from .config import RepoLlmConfig
+from .database import RadarDatabase
+from .llm_client import ModelClient
+from .ranking import FeedbackRecord, RankingConfig, RankingEntry, rank_candidates
+from .sources import SourceAdapter, SourceCollector, default_adapters
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_DB_PATH = Path("data") / "radar.db"
+DEFAULT_DAILY_PATH = Path("data") / "daily.json"
+DEFAULT_CANDIDATES_LIMIT = 300
+
+
+def default_radar_sources() -> list[Source]:
+    """返回 MU-02 / WB-02 实测可用的默认公开信源清单。"""
+    return [
+        Source(
+            source_id="blog-baoyu",
+            platform="rss",
+            name="宝玉的分享",
+            url="https://baoyu.io/feed.xml",
+            state="core",
+            use_proxy=True,
+            config={"limit": 15, "discovered_via": "MU-02 实测验证"},
+        ),
+        Source(
+            source_id="blog-qiaomu",
+            platform="rss",
+            name="乔木博客",
+            url="https://blog.qiaomu.ai/feed.xml",
+            state="core",
+            use_proxy=True,
+            config={"limit": 15, "discovered_via": "MU-02 实测验证"},
+        ),
+        Source(
+            source_id="blog-guizang",
+            platform="rss",
+            name="歸藏的 AI 工具箱",
+            url="https://www.guizang.ai/rss.xml",
+            state="core",
+            use_proxy=True,
+            config={"limit": 15, "discovered_via": "MU-02 实测验证"},
+        ),
+        Source(
+            source_id="blog-simonw",
+            platform="rss",
+            name="Simon Willison's Weblog",
+            url="https://simonwillison.net/atom/everything/",
+            state="core",
+            use_proxy=True,
+            config={"limit": 15, "discovered_via": "MU-02 实测验证"},
+        ),
+        Source(
+            source_id="hn-frontpage",
+            platform="rss",
+            name="Hacker News Frontpage",
+            url="https://hnrss.org/frontpage",
+            state="core",
+            use_proxy=True,
+            config={"limit": 20, "discovered_via": "MU-02 实测验证"},
+        ),
+        Source(
+            source_id="v2ex-hot",
+            platform="v2ex",
+            name="V2EX 热门主题",
+            url="https://www.v2ex.com/api/topics/hot.json",
+            state="core",
+            use_proxy=True,
+            config={"limit": 20, "discovered_via": "MU-02 / WB-02 实测验证"},
+        ),
+        Source(
+            source_id="github-ai-agents",
+            platform="github",
+            name="GitHub AI Agents 搜索",
+            url="https://api.github.com/search/repositories",
+            state="core",
+            use_proxy=True,
+            config={
+                "query": "AI agent OR llm stars:>10",
+                "limit": 15,
+                "discovered_via": "WB-02 GitHub Search",
+            },
+        ),
+    ]
+
+
+def load_radar_sources(path: str | Path | None = None) -> list[Source]:
+    if path is None:
+        return default_radar_sources()
+    file_path = Path(path)
+    raw_text = file_path.read_text(encoding="utf-8")
+    is_json = file_path.suffix.lower() == ".json"
+    loaded = json.loads(raw_text) if is_json else yaml.safe_load(raw_text)
+    rows = loaded.get("sources") if isinstance(loaded, dict) else loaded
+    if not isinstance(rows, list):
+        raise ValueError("信源配置文件必须包含 sources 列表")
+    return [Source.from_dict(row) for row in rows if isinstance(row, dict)]
+
+
+def build_model_client_from_env() -> tuple[ModelClient | None, str]:
+    api_key = (
+        os.getenv("REPO_LLM_API_KEY")
+        or os.getenv("OPENAI_API_KEY")
+        or os.getenv("AI_API_KEY")
+        or ""
+    ).strip()
+    model = (
+        os.getenv("REPO_LLM_MODEL")
+        or os.getenv("OPENAI_MODEL")
+        or os.getenv("AI_MODEL")
+        or ""
+    ).strip()
+    if not api_key or not model:
+        return None, ""
+    base_url = (
+        os.getenv("REPO_LLM_BASE_URL")
+        or os.getenv("OPENAI_BASE_URL")
+        or os.getenv("AI_BASE_URL")
+        or "https://api.openai.com/v1"
+    ).strip()
+    cfg = RepoLlmConfig(
+        enabled=True,
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        timeout_seconds=30,
+        max_retries=1,
+    )
+    return ModelClient(cfg), model
+
+
+def rule_fallback_dimensions(item: UnifiedItem) -> dict[str, int]:
+    """无模型或降级时的保守规则六维分（不给品牌/高星额外加分）。"""
+    body_len = len((item.content or "").strip())
+    has_full = item.content_status == "full" and body_len >= 200
+    long_term = 2 if item.source_platform in {"rss", "github"} else 1
+    evidence = 2 if has_full else 1
+    novelty = 2 if item.published_at else 1
+    utility = 2 if (item.content_type == "repo" or body_len >= 400) else 1
+    fmt = 2 if has_full else 1
+    return {
+        "long_term": long_term,
+        "evidence": evidence,
+        "novelty": novelty,
+        "utility_or_inspiration": utility,
+        "format": fmt,
+        "temporary": 0,
+    }
+
+
+def _to_storage_analysis(analyzed: AnalyzedItem, model_name: str) -> Analysis:
+    src = analyzed.analysis
+    return Analysis(
+        item_id=src.item_id,
+        topics=list(src.topics),
+        kind=src.kind or "post",
+        claim=src.claim,
+        evidence=[ev.to_dict() for ev in src.evidence],
+        unknowns=list(src.unknowns),
+        analysis_status=src.analysis_status,
+        model=model_name,
+        analyzed_at=utc_now_iso(),
+    )
+
+
+def _load_recent_feedback_records(db: RadarDatabase) -> list[FeedbackRecord]:
+    rows = db._connection.execute(
+        """
+        SELECT f.grade, f.saved, f.updated_at, i.item_id,
+               u.payload_json AS item_json,
+               (SELECT a.payload_json FROM analyses a
+                WHERE a.item_id = i.item_id ORDER BY a.analyzed_at DESC LIMIT 1) AS analysis_json,
+               (SELECT c.event_id FROM candidates c
+                WHERE c.run_id = i.run_id AND c.item_id = i.item_id LIMIT 1) AS event_id
+        FROM feedback f
+        JOIN impressions i ON i.impression_id = f.impression_id
+        JOIN unified_items u ON u.item_id = i.item_id
+        WHERE f.grade IS NOT NULL
+        """
+    ).fetchall()
+    records: list[FeedbackRecord] = []
+    for row in rows:
+        item_data = json.loads(row["item_json"])
+        author_id = str(item_data.get("author_id") or "")
+        if not author_id:
+            continue
+        topics: list[str] = []
+        if row["analysis_json"]:
+            analysis_data = json.loads(row["analysis_json"])
+            topics = [str(t) for t in analysis_data.get("topics") or [] if t]
+        if not topics:
+            topics = ["AI 协作"]
+        event_id = str(row["event_id"] or row["item_id"])
+        for topic in topics:
+            records.append(
+                FeedbackRecord(
+                    author_id=author_id,
+                    topic=topic,
+                    event_id=event_id,
+                    grade=row["grade"],
+                    recorded_at=row["updated_at"],
+                    saved=bool(row["saved"]),
+                )
+            )
+    return records
+
+
+@dataclass(slots=True)
+class RadarRunSummary:
+    run_id: str
+    db_path: Path
+    daily_path: Path
+    sources_ok: int
+    sources_failed: int
+    collected_count: int
+    today_count: int
+    classic_count: int
+    pending_count: int
+    rejected_count: int
+    used_llm: bool
+
+
+def run_radar(
+    *,
+    db_path: str | Path = DEFAULT_DB_PATH,
+    daily_path: str | Path = DEFAULT_DAILY_PATH,
+    sources: Sequence[Source] | None = None,
+    adapters: dict[str, SourceAdapter] | None = None,
+    model_client: ModelClient | None = None,
+    model_name: str = "",
+    use_llm: bool = True,
+    ranking_config: RankingConfig | None = None,
+    mode: str = "refresh",
+    profile_tags: list[str] | None = None,
+    max_candidates: int = DEFAULT_CANDIDATES_LIMIT,
+) -> RadarRunSummary:
+    """执行一次完整的 Radar V1 采集、分析、排序、入库与 daily.json 导出。"""
+    resolved_db = Path(db_path)
+    resolved_daily = Path(daily_path)
+    active_sources = list(sources) if sources is not None else default_radar_sources()
+    active_adapters = adapters if adapters is not None else default_adapters()
+    cfg = ranking_config or RankingConfig()
+
+    owned_client = False
+    if use_llm and model_client is None:
+        model_client, model_name = build_model_client_from_env()
+        owned_client = model_client is not None
+
+    try:
+        with RadarDatabase(resolved_db) as db:
+            run_id = db.start_run(mode=mode)
+            collector = SourceCollector(active_adapters, database=db)
+            batch = collector.collect(active_sources, run_id)
+
+            sources_ok = sum(1 for res in batch.results if res.attempt.status == "ok")
+            sources_failed = sum(1 for res in batch.results if res.attempt.status != "ok")
+
+            # 按 item_id 去重并限制单日候选上限
+            unique_items: dict[str, UnifiedItem] = {}
+            for item in batch.items:
+                if item.item_id not in unique_items:
+                    unique_items[item.item_id] = item
+                if len(unique_items) >= max_candidates:
+                    break
+            items = list(unique_items.values())
+
+            analyzed_map: dict[str, AnalyzedItem] = {}
+            used_llm = False
+            if use_llm and model_client is not None and items:
+                pipeline = AnalysisPipeline(model_client, model_name=model_name)
+                pipeline_result = pipeline.run(
+                    [item.to_dict() for item in items],
+                    profile_tags=profile_tags or ["AI 协作", "开源工具"],
+                )
+                for analyzed in pipeline_result.items:
+                    analyzed_map[analyzed.analysis.item_id] = analyzed
+                used_llm = True
+
+            entries: list[RankingEntry] = []
+            for item in items:
+                analyzed = analyzed_map.get(item.item_id)
+                if analyzed is not None:
+                    storage_analysis = _to_storage_analysis(analyzed, model_name)
+                    dims = analyzed.dimensions.to_dict()
+                    incomplete = not analyzed.dimensions.is_complete()
+                    if incomplete and item.content_status != "title_only":
+                        dims = rule_fallback_dimensions(item)
+                    reason = storage_analysis.claim or item.summary or item.title
+                else:
+                    is_title_only = item.content_status == "title_only"
+                    storage_analysis = Analysis(
+                        item_id=item.item_id,
+                        topics=["AI 协作"],
+                        kind=item.content_type,
+                        claim="" if is_title_only else (item.summary or item.title)[:160],
+                        evidence=(
+                            []
+                            if is_title_only
+                            else [{"url": item.url, "locator": "来源原文", "basis": "firsthand"}]
+                        ),
+                        unknowns=(
+                            ["仅有标题，等待补抓"]
+                            if is_title_only
+                            else ["未启用模型，已按规则基础分排序"]
+                        ),
+                        analysis_status="pending" if is_title_only else "fallback",
+                        analyzed_at=utc_now_iso(),
+                    )
+                    dims = {} if is_title_only else rule_fallback_dimensions(item)
+                    reason = (
+                        "仅有标题，等待补抓"
+                        if is_title_only
+                        else (item.summary or item.title)[:120]
+                    )
+
+                candidate = Candidate(
+                    run_id=run_id,
+                    item_id=item.item_id,
+                    need_id="ai-practice",
+                    score_version=cfg.version,
+                    event_id=str(item.metadata.get("event_id") or item.item_id),
+                    stage="pending" if item.content_status == "title_only" else "main",
+                    reason=reason,
+                    why=reason,
+                )
+                entries.append(
+                    RankingEntry(
+                        item=item,
+                        analysis=storage_analysis,
+                        candidate=candidate,
+                        dimensions=dims,
+                    )
+                )
+
+            feedback_records = _load_recent_feedback_records(db)
+            ranked = rank_candidates(
+                entries,
+                feedback_records=feedback_records,
+                config=cfg,
+                now=datetime.now(timezone.utc),
+            )
+            buckets = (
+                ranked.today,
+                ranked.classic,
+                ranked.pending,
+                ranked.rejected,
+                ranked.folded,
+            )
+            for bucket in buckets:
+                for ranked_item in bucket:
+                    db.save_case(ranked_item.item, ranked_item.candidate, ranked_item.analysis)
+
+            run_status = "ok"
+            if sources_failed and sources_ok == 0:
+                run_status = "failed"
+            elif sources_failed:
+                run_status = "partial"
+            db.commit_run(run_id, resolved_daily, status=run_status)
+
+            return RadarRunSummary(
+                run_id=run_id,
+                db_path=resolved_db,
+                daily_path=resolved_daily,
+                sources_ok=sources_ok,
+                sources_failed=sources_failed,
+                collected_count=len(items),
+                today_count=len(ranked.today),
+                classic_count=len(ranked.classic),
+                pending_count=len(ranked.pending),
+                rejected_count=len(ranked.rejected),
+                used_llm=used_llm,
+            )
+    finally:
+        if owned_client and model_client is not None:
+            model_client.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="repo-courier-radar",
+        description="执行 Radar V1 真实采集、分析/降级、S3 排序并写入 SQLite",
+    )
+    parser.add_argument("--db", default=str(DEFAULT_DB_PATH), help="SQLite 数据库路径")
+    parser.add_argument("--daily", default=str(DEFAULT_DAILY_PATH), help="兼容 daily.json 输出路径")
+    parser.add_argument("--sources", help="自定义信源 YAML/JSON 文件路径")
+    parser.add_argument("--only", help="仅抓取指定 source_id（逗号分隔）")
+    parser.add_argument("--proxy", help="可选代理地址，如 socks5://...（写入当前进程代理环境变量）")
+    parser.add_argument("--no-llm", action="store_true", help="跳过模型调用，按规则基础分快速实跑")
+    parser.add_argument("--verbose", action="store_true", help="输出调试日志")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s - %(message)s",
+    )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+    if args.proxy:
+        os.environ["HTTP_PROXY"] = args.proxy
+        os.environ["HTTPS_PROXY"] = args.proxy
+        os.environ["ALL_PROXY"] = args.proxy
+
+    try:
+        sources = load_radar_sources(args.sources)
+        if args.only:
+            wanted = {part.strip() for part in args.only.split(",") if part.strip()}
+            sources = [src for src in sources if src.source_id in wanted]
+            if not sources:
+                raise ValueError(f"未匹配到指定信源: {args.only}")
+        summary = run_radar(
+            db_path=args.db,
+            daily_path=args.daily,
+            sources=sources,
+            use_llm=not args.no_llm,
+        )
+    except Exception as exc:
+        logger.error("Radar 运行失败: %s", exc)
+        return 1
+
+    mode_label = "模型精析" if summary.used_llm else "规则基础分（未启用模型）"
+    print(
+        f"完成 run_id={summary.run_id}（{mode_label}）："
+        f"信源成功 {summary.sources_ok} / 失败 {summary.sources_failed}，"
+        f"采集 {summary.collected_count} 条，"
+        f"今日精选 {summary.today_count} 条，待补抓 {summary.pending_count} 条，"
+        f"过滤 {summary.rejected_count} 条"
+    )
+    print(f"SQLite：{summary.db_path}")
+    print(f"Daily JSON：{summary.daily_path}")
+    return 0
+
+
+__all__ = [
+    "DEFAULT_DAILY_PATH",
+    "DEFAULT_DB_PATH",
+    "RadarRunSummary",
+    "build_model_client_from_env",
+    "build_parser",
+    "default_radar_sources",
+    "load_radar_sources",
+    "main",
+    "rule_fallback_dimensions",
+    "run_radar",
+]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

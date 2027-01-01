@@ -2,18 +2,21 @@ from .base import CollectionBatch, RawFetch, SourceAdapter, SourceCollector, Sou
 from .github_search import GitHubSearchAdapter
 from .hn import HackerNewsCommentsAdapter
 from .rss import RssAtomAdapter
+from .v2ex import V2exPublicAdapter
 
 
 def default_adapters() -> dict[str, SourceAdapter]:
     rss = RssAtomAdapter()
     github = GitHubSearchAdapter()
     hn = HackerNewsCommentsAdapter()
+    v2ex = V2exPublicAdapter()
     return {
         "rss": rss,
         "atom": rss,
         "github": github,
         "hackernews": hn,
         "hn": hn,
+        "v2ex": v2ex,
     }
 
 
@@ -26,5 +29,6 @@ __all__ = [
     "SourceAdapter",
     "SourceCollector",
     "SourceResult",
+    "V2exPublicAdapter",
     "default_adapters",
 ]
