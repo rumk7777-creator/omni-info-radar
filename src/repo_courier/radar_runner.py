@@ -14,8 +14,8 @@ import os
 import sys
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import yaml
@@ -256,6 +256,107 @@ def _load_recent_feedback_records(db: RadarDatabase) -> list[FeedbackRecord]:
     return records
 
 
+def _sync_sources_to_db(
+    db: RadarDatabase,
+    sources: Sequence[Source],
+    *,
+    reset_cursor: bool = False,
+) -> None:
+    """将最新信源配置同步到 SQLite，保留 state；URL 变更或显式重置时清空旧游标。"""
+    for src in sources:
+        existing = db.get_source(src.source_id)
+        if existing is None:
+            db.save_source(src)
+            continue
+        keep_cursor = "" if (reset_cursor or existing.url != src.url) else existing.cursor
+        merged = replace(
+            src,
+            state=existing.state,
+            cursor=keep_cursor,
+            created_at=existing.created_at,
+        )
+        db.save_source(merged)
+
+
+def _load_recent_db_items(
+    db: RadarDatabase,
+    source_ids: Sequence[str],
+    *,
+    lookback_hours: int = 72,
+    per_source_limit: int = 12,
+) -> list[UnifiedItem]:
+    """从 SQLite 召回近 N 小时内已采集的各信源条目，避免同日重跑时被游标跳空。"""
+    if lookback_hours <= 0 or not source_ids:
+        return []
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=lookback_hours)).isoformat()
+    placeholders = ",".join("?" for _ in source_ids)
+    rows = db._connection.execute(
+        f"""
+        SELECT source_id, payload_json
+        FROM unified_items
+        WHERE source_id IN ({placeholders}) AND collected_at >= ?
+        ORDER BY collected_at DESC
+        """,
+        (*source_ids, cutoff),
+    ).fetchall()
+    counts: dict[str, int] = {}
+    items: list[UnifiedItem] = []
+    for row in rows:
+        sid = str(row["source_id"])
+        if counts.get(sid, 0) >= per_source_limit:
+            continue
+        try:
+            items.append(UnifiedItem.from_dict(json.loads(row["payload_json"])))
+            counts[sid] = counts.get(sid, 0) + 1
+        except Exception:
+            continue
+    return items
+
+
+def _load_cached_analyses(
+    db: RadarDatabase,
+    item_ids: Sequence[str],
+    *,
+    model_name: str,
+) -> dict[str, tuple[Analysis, dict[str, int | None]]]:
+    """复用 SQLite 中同模型已生成的中文精析结果（含 brief），避免重复调模型。"""
+    if not item_ids or not model_name:
+        return {}
+    placeholders = ",".join("?" for _ in item_ids)
+    rows = db._connection.execute(
+        f"""
+        SELECT a.item_id, a.payload_json AS analysis_json,
+               (SELECT c.payload_json FROM candidates c
+                WHERE c.item_id = a.item_id ORDER BY c.created_at DESC LIMIT 1) AS cand_json
+        FROM analyses a
+        WHERE a.item_id IN ({placeholders})
+          AND a.analysis_status = 'ok'
+          AND a.model = ?
+        ORDER BY a.analyzed_at DESC
+        """,
+        (*item_ids, model_name),
+    ).fetchall()
+    cached: dict[str, tuple[Analysis, dict[str, int | None]]] = {}
+    for row in rows:
+        iid = str(row["item_id"])
+        if iid in cached:
+            continue
+        try:
+            analysis_obj = Analysis.from_dict(json.loads(row["analysis_json"]))
+            if not analysis_obj.brief:
+                continue
+            dims: dict[str, int | None] = {}
+            if row["cand_json"]:
+                cand_data = json.loads(row["cand_json"])
+                raw_dims = cand_data.get("dimensions")
+                if isinstance(raw_dims, dict):
+                    dims = raw_dims
+            cached[iid] = (analysis_obj, dims)
+        except Exception:
+            continue
+    return cached
+
+
 @dataclass(slots=True)
 class RadarRunSummary:
     run_id: str
@@ -285,6 +386,8 @@ def run_radar(
     mode: str = "refresh",
     profile_tags: list[str] | None = None,
     max_candidates: int = DEFAULT_CANDIDATES_LIMIT,
+    lookback_hours: int = 72,
+    reset_cursor: bool = False,
 ) -> RadarRunSummary:
     """执行一次完整的 Radar V1 采集、分析、排序、入库与 daily.json 导出。"""
     resolved_db = Path(db_path)
@@ -300,6 +403,7 @@ def run_radar(
 
     try:
         with RadarDatabase(resolved_db) as db:
+            _sync_sources_to_db(db, active_sources, reset_cursor=reset_cursor)
             run_id = db.start_run(mode=mode)
             t_collect = time.monotonic()
             print(f"[1/3] 正在采集 {len(active_sources)} 个信源...", flush=True)
@@ -309,29 +413,56 @@ def run_radar(
             sources_ok = sum(1 for res in batch.results if res.attempt.status == "ok")
             sources_failed = sum(1 for res in batch.results if res.attempt.status != "ok")
 
-            # 按 item_id 去重并限制单日候选上限
+            # 合并本轮新增 + 近 lookback_hours 小时内已入库的各信源候选，避免同日重跑丢失内容
             unique_items: dict[str, UnifiedItem] = {}
+            per_source_pool: dict[str, int] = {}
+            per_source_pool_limit = 12
             for item in batch.items:
                 if item.item_id not in unique_items:
                     unique_items[item.item_id] = item
+                    per_source_pool[item.source_id] = per_source_pool.get(item.source_id, 0) + 1
                 if len(unique_items) >= max_candidates:
                     break
+            recalled = _load_recent_db_items(
+                db,
+                [src.source_id for src in active_sources],
+                lookback_hours=lookback_hours,
+                per_source_limit=per_source_pool_limit,
+            )
+            for item in recalled:
+                if len(unique_items) >= max_candidates:
+                    break
+                if item.item_id in unique_items:
+                    continue
+                if per_source_pool.get(item.source_id, 0) >= per_source_pool_limit:
+                    continue
+                unique_items[item.item_id] = item
+                per_source_pool[item.source_id] = per_source_pool.get(item.source_id, 0) + 1
             items = list(unique_items.values())
             print(
                 f"      采集完成：成功 {sources_ok}/{len(active_sources)}，"
-                f"去重后 {len(items)} 条（{time.monotonic() - t_collect:.1f}s）",
+                f"本轮新增 {len(batch.items)} 条，合并近 {lookback_hours}h 候选共 {len(items)} 条"
+                f"（{time.monotonic() - t_collect:.1f}s）",
                 flush=True,
             )
 
+            cached_analyses = (
+                _load_cached_analyses(db, [it.item_id for it in items], model_name=model_name)
+                if (use_llm and model_client is not None and items)
+                else {}
+            )
+            items_to_analyze = [it for it in items if it.item_id not in cached_analyses]
+
             analyzed_map: dict[str, AnalyzedItem] = {}
-            used_llm = False
-            if use_llm and model_client is not None and items:
+            used_llm = bool(cached_analyses)
+            if use_llm and model_client is not None and items_to_analyze:
                 llm_concurrency = _resolve_env_int("RADAR_LLM_CONCURRENCY", 4, minimum=1)
                 deep_limit = _resolve_env_int("RADAR_DEEP_LIMIT", 10, minimum=0)
                 t_llm = time.monotonic()
                 print(
-                    f"[2/3] 正在模型粗筛与精析（{len(items)} 条，并发 {llm_concurrency}，"
-                    f"深度精析上限 {deep_limit}）...",
+                    f"[2/3] 正在模型粗筛与精析（新增待分析 {len(items_to_analyze)} 条，"
+                    f"复用缓存 {len(cached_analyses)} 条，并发 {llm_concurrency}，"
+                    f"精析上限 {deep_limit}）...",
                     flush=True,
                 )
                 pipeline_cfg = PipelineConfig(
@@ -342,7 +473,7 @@ def run_radar(
                     model_client, config=pipeline_cfg, model_name=model_name
                 )
                 pipeline_result = pipeline.run(
-                    [item.to_dict() for item in items],
+                    [item.to_dict() for item in items_to_analyze],
                     profile_tags=profile_tags
                     or ["AI 实用玩法", "AI 编程与 Agent", "开源工具", "前沿模型动态"],
                 )
@@ -354,17 +485,34 @@ def run_radar(
                     f"（{time.monotonic() - t_llm:.1f}s）",
                     flush=True,
                 )
+            elif cached_analyses:
+                print(
+                    f"[2/3] 全部 {len(cached_analyses)} 条已命中本地模型缓存，跳过重复调用",
+                    flush=True,
+                )
             print("[3/3] 正在排序并写入本地数据库...", flush=True)
 
             entries: list[RankingEntry] = []
             for item in items:
                 analyzed = analyzed_map.get(item.item_id)
+                cached_pair = cached_analyses.get(item.item_id)
                 ai_low_value = False
                 if analyzed is not None:
                     storage_analysis = _to_storage_analysis(analyzed, model_name)
                     dims = analyzed.dimensions.to_dict()
                     incomplete = not analyzed.dimensions.is_complete()
                     if incomplete and item.content_status != "title_only":
+                        dims = rule_fallback_dimensions(item)
+                    if (
+                        storage_analysis.analysis_status == "ok"
+                        and dims.get("long_term") == 0
+                        and dims.get("utility_or_inspiration") == 0
+                    ):
+                        ai_low_value = True
+                    reason = storage_analysis.claim or item.summary or item.title
+                elif cached_pair is not None:
+                    storage_analysis, dims = cached_pair
+                    if not dims and item.content_status != "title_only":
                         dims = rule_fallback_dimensions(item)
                     if (
                         storage_analysis.analysis_status == "ok"
