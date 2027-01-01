@@ -775,6 +775,7 @@ def _build_run_metrics(
     run_id: str,
     mode: str,
     raw_fetched_count: int,
+    dedup_dropped_count: int | None = None,
     collected_items: Sequence[UnifiedItem],
     today_items: Sequence[Any],
     classic_items: Sequence[Any],
@@ -789,8 +790,12 @@ def _build_run_metrics(
     sources_failed: int,
 ) -> dict[str, Any]:
     collected_count = len(collected_items)
-    raw_total = max(raw_fetched_count, collected_count)
-    dedup_dropped = max(0, raw_total - collected_count)
+    if dedup_dropped_count is not None:
+        raw_total = max(raw_fetched_count, dedup_dropped_count)
+        dedup_dropped = max(0, dedup_dropped_count)
+    else:
+        raw_total = max(raw_fetched_count, collected_count)
+        dedup_dropped = max(0, raw_total - collected_count)
     dedup_rate = round(dedup_dropped / raw_total, 4) if raw_total > 0 else 0.0
 
     recommended_ranked = [*today_items, *classic_items]
@@ -926,6 +931,7 @@ def run_radar(
                     per_source_pool[item.source_id] = per_source_pool.get(item.source_id, 0) + 1
                 if len(unique_items) >= max_candidates:
                     break
+            batch_dedup_dropped = max(0, len(batch.items) - len(unique_items))
             recalled = _load_recent_db_items(
                 db,
                 active_source_ids,
@@ -955,7 +961,7 @@ def run_radar(
                 if classic_item.item_id not in unique_items:
                     unique_items[classic_item.item_id] = classic_item
             items = list(unique_items.values())
-            raw_fetched_count = len(batch.items) + len(recalled) + len(classic_recalled)
+            raw_fetched_count = len(batch.items) if batch.items else len(items)
             print(
                 f"      采集完成：成功 {sources_ok}/{len(runnable_sources)}，"
                 f"本轮新增 {len(batch.items)} 条，合并候选共 {len(items)} 条"
@@ -1058,6 +1064,7 @@ def run_radar(
                 run_id=run_id,
                 mode=mode,
                 raw_fetched_count=raw_fetched_count,
+                dedup_dropped_count=batch_dedup_dropped,
                 collected_items=items,
                 today_items=ranked.today,
                 classic_items=ranked.classic,
