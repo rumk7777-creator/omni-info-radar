@@ -14,10 +14,11 @@ import os
 import sys
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlunsplit
 
 import yaml
 
@@ -39,9 +40,70 @@ DEFAULT_DAILY_PATH = Path("data") / "daily.json"
 DEFAULT_CANDIDATES_LIMIT = 300
 
 
+def _https_url(host: str, path: str) -> str:
+    return urlunsplit(("https", host, path, "", ""))
+
+
 def default_radar_sources() -> list[Source]:
-    """返回 MU-02 / WB-02 实测可用的默认公开信源清单。"""
+    """返回 V1.1 实测可用的默认公开信源清单（个人实践者 + 主流 AI 厂商官方渠道，不设厂商偏好）。"""
     return [
+        Source(
+            source_id="official-openai",
+            platform="rss",
+            name="OpenAI News (官方)",
+            url=_https_url("openai.com", "/news/rss.xml"),
+            state="core",
+            use_proxy=True,
+            config={"limit": 12, "discovered_via": "V1.1 P1 主流 AI 厂商官方公开 RSS"},
+        ),
+        Source(
+            source_id="official-deepmind",
+            platform="rss",
+            name="Google DeepMind Blog (官方)",
+            url=_https_url("deepmind.google", "/blog/rss.xml"),
+            state="core",
+            use_proxy=True,
+            config={"limit": 12, "discovered_via": "V1.1 P1 主流 AI 厂商官方公开 RSS"},
+        ),
+        Source(
+            source_id="official-huggingface",
+            platform="rss",
+            name="Hugging Face Blog (官方)",
+            url=_https_url("huggingface.co", "/blog/feed.xml"),
+            state="core",
+            use_proxy=True,
+            config={"limit": 12, "discovered_via": "V1.1 P1 主流 AI 厂商官方公开 RSS"},
+        ),
+        Source(
+            source_id="official-mistral",
+            platform="rss",
+            name="Mistral AI News (官方)",
+            url=_https_url("mistral.ai", "/news/rss"),
+            state="core",
+            use_proxy=True,
+            config={"limit": 10, "discovered_via": "V1.1 P1 主流 AI 厂商官方公开 RSS"},
+        ),
+        Source(
+            source_id="official-anthropic",
+            platform="rss",
+            name="Anthropic News (公开镜像)",
+            url=_https_url("rsshub.bestblogs.dev", "/anthropic/news"),
+            state="core",
+            use_proxy=True,
+            config={"limit": 10, "discovered_via": "V1.1 P1 主流 AI 厂商公开镜像 RSS"},
+        ),
+        Source(
+            source_id="official-anthropic-eng",
+            platform="rss",
+            name="Anthropic Engineering (公开镜像)",
+            url=_https_url(
+                "raw.githubusercontent.com",
+                "/Olshansk/rss-feeds/main/feeds/feed_anthropic_engineering.xml",
+            ),
+            state="core",
+            use_proxy=True,
+            config={"limit": 10, "discovered_via": "V1.1 P1 主流 AI 厂商工程博客公开镜像"},
+        ),
         Source(
             source_id="blog-baoyu",
             platform="rss",
@@ -549,7 +611,17 @@ def _build_ranking_entries(
                 evidence=(
                     []
                     if is_title_only
-                    else [{"url": item.url, "locator": "来源原文", "basis": "firsthand"}]
+                    else [
+                        {
+                            "url": item.url,
+                            "locator": "来源原文",
+                            "basis": (
+                                "official"
+                                if item.source_id.startswith("official-")
+                                else "firsthand"
+                            ),
+                        }
+                    ]
                 ),
                 unknowns=(
                     ["仅有标题，等待补抓"]
@@ -694,6 +766,104 @@ class RadarRunSummary:
     rejected_count: int
     used_llm: bool
     failures: tuple[tuple[str, str], ...] = ()
+    metrics: dict[str, Any] = field(default_factory=dict)
+
+
+def _build_run_metrics(
+    db: RadarDatabase,
+    *,
+    run_id: str,
+    mode: str,
+    raw_fetched_count: int,
+    collected_items: Sequence[UnifiedItem],
+    today_items: Sequence[Any],
+    classic_items: Sequence[Any],
+    pending_count: int,
+    rejected_count: int,
+    cache_hits: int,
+    input_tokens: int,
+    output_tokens: int,
+    model_calls: int,
+    duration_seconds: float,
+    sources_ok: int,
+    sources_failed: int,
+) -> dict[str, Any]:
+    collected_count = len(collected_items)
+    raw_total = max(raw_fetched_count, collected_count)
+    dedup_dropped = max(0, raw_total - collected_count)
+    dedup_rate = round(dedup_dropped / raw_total, 4) if raw_total > 0 else 0.0
+
+    recommended_ranked = [*today_items, *classic_items]
+    recommended_count = len(recommended_ranked)
+    cache_hit_rate = (
+        round(min(cache_hits, collected_count) / collected_count, 4)
+        if collected_count > 0
+        else 0.0
+    )
+
+    collected_by_source: dict[str, int] = {}
+    for it in collected_items:
+        collected_by_source[it.source_id] = collected_by_source.get(it.source_id, 0) + 1
+    recommended_by_source: dict[str, int] = {}
+    for entry in recommended_ranked:
+        sid = entry.item.source_id
+        recommended_by_source[sid] = recommended_by_source.get(sid, 0) + 1
+    per_source_yield = [
+        {
+            "source_id": sid,
+            "collected": cnt,
+            "recommended": recommended_by_source.get(sid, 0),
+            "yield_rate": round(recommended_by_source.get(sid, 0) / cnt, 4) if cnt > 0 else 0.0,
+        }
+        for sid, cnt in sorted(collected_by_source.items())
+    ]
+    source_effective_yield_rate = (
+        round(recommended_count / collected_count, 4) if collected_count > 0 else 0.0
+    )
+
+    prev_recommended = db.get_previous_recommended_items(run_id)
+    zero_delta_repeat_count = 0
+    if prev_recommended and recommended_ranked:
+        for entry in recommended_ranked:
+            prev_ts = prev_recommended.get(entry.item.item_id)
+            if prev_ts is not None and prev_ts == (entry.item.collected_at or ""):
+                zero_delta_repeat_count += 1
+    zero_delta_repeat_rate = (
+        round(zero_delta_repeat_count / recommended_count, 4)
+        if (prev_recommended and recommended_count > 0)
+        else 0.0
+    )
+
+    feedback_metrics = db.compute_feedback_metrics()
+    return {
+        "run_id": run_id,
+        "mode": mode,
+        "sources_ok": sources_ok,
+        "sources_failed": sources_failed,
+        "raw_fetched_count": raw_total,
+        "collected_count": collected_count,
+        "dedup_dropped_count": dedup_dropped,
+        "dedup_rate": dedup_rate,
+        "recommended_count": recommended_count,
+        "today_count": len(today_items),
+        "classic_count": len(classic_items),
+        "pending_count": pending_count,
+        "rejected_count": rejected_count,
+        "model_tokens": {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens,
+            "model_calls": model_calls,
+        },
+        "cache_hits": min(cache_hits, collected_count),
+        "cache_hit_rate": cache_hit_rate,
+        "duration_seconds": round(max(0.0, duration_seconds), 2),
+        "source_effective_yield_rate": source_effective_yield_rate,
+        "per_source_yield": per_source_yield,
+        "zero_delta_repeat_count": zero_delta_repeat_count,
+        "zero_delta_repeat_rate": zero_delta_repeat_rate,
+        **feedback_metrics,
+    }
 
 
 def run_radar(
@@ -737,7 +907,8 @@ def run_radar(
                 or ["AI 实用玩法", "AI 编程与 Agent", "开源工具", "前沿模型动态"]
             )
             run_id = db.start_run(mode=mode)
-            t_collect = time.monotonic()
+            t_run_start = time.monotonic()
+            t_collect = t_run_start
             print(f"[1/3] 正在采集 {len(runnable_sources)} 个信源...", flush=True)
             collector = SourceCollector(active_adapters, database=db)
             batch = collector.collect(runnable_sources, run_id)
@@ -771,14 +942,20 @@ def run_radar(
                 unique_items[item.item_id] = item
                 per_source_pool[item.source_id] = per_source_pool.get(item.source_id, 0) + 1
             now = datetime.now(timezone.utc)
-            for classic_item in db.list_classic_eligible_items(min_age_days=30, limit=60, now=now):
+            classic_recalled = [
+                classic_item
+                for classic_item in db.list_classic_eligible_items(
+                    min_age_days=30, limit=60, now=now
+                )
+                if classic_item.source_id not in removed_source_ids
+            ]
+            for classic_item in classic_recalled:
                 if len(unique_items) >= max_candidates:
                     break
-                if classic_item.source_id in removed_source_ids:
-                    continue
                 if classic_item.item_id not in unique_items:
                     unique_items[classic_item.item_id] = classic_item
             items = list(unique_items.values())
+            raw_fetched_count = len(batch.items) + len(recalled) + len(classic_recalled)
             print(
                 f"      采集完成：成功 {sources_ok}/{len(runnable_sources)}，"
                 f"本轮新增 {len(batch.items)} 条，合并候选共 {len(items)} 条"
@@ -797,6 +974,10 @@ def run_radar(
 
             analyzed_map: dict[str, AnalyzedItem] = {}
             used_llm = bool(use_llm and model_client is not None and cached_analyses)
+            llm_input_tokens = 0
+            llm_output_tokens = 0
+            llm_model_calls = 0
+            llm_cache_hits = len(cached_analyses)
             if use_llm and model_client is not None and items_to_analyze:
                 llm_concurrency = _resolve_env_int("RADAR_LLM_CONCURRENCY", 4, minimum=1)
                 deep_limit = _resolve_env_int("RADAR_DEEP_LIMIT", 10, minimum=0)
@@ -820,6 +1001,10 @@ def run_radar(
                 )
                 for analyzed in pipeline_result.items:
                     analyzed_map[analyzed.analysis.item_id] = analyzed
+                llm_input_tokens = pipeline_result.usage.input_tokens
+                llm_output_tokens = pipeline_result.usage.output_tokens
+                llm_model_calls = pipeline_result.usage.model_calls
+                llm_cache_hits += pipeline_result.usage.cache_hits
                 used_llm = True
                 print(
                     f"      模型完成：调用 {pipeline_result.usage.model_calls} 次"
@@ -868,6 +1053,25 @@ def run_radar(
             elif sources_failed:
                 run_status = "partial"
             db.commit_run(run_id, resolved_daily, status=run_status)
+            run_metrics = _build_run_metrics(
+                db,
+                run_id=run_id,
+                mode=mode,
+                raw_fetched_count=raw_fetched_count,
+                collected_items=items,
+                today_items=ranked.today,
+                classic_items=ranked.classic,
+                pending_count=len(ranked.pending),
+                rejected_count=len(ranked.rejected),
+                cache_hits=llm_cache_hits,
+                input_tokens=llm_input_tokens,
+                output_tokens=llm_output_tokens,
+                model_calls=llm_model_calls,
+                duration_seconds=time.monotonic() - t_run_start,
+                sources_ok=sources_ok,
+                sources_failed=sources_failed,
+            )
+            db.save_run_metrics(run_id, run_metrics)
 
             failure_pairs = tuple(
                 (res.attempt.source_id, res.attempt.reason)
@@ -887,6 +1091,7 @@ def run_radar(
                 rejected_count=len(ranked.rejected),
                 used_llm=used_llm,
                 failures=failure_pairs,
+                metrics=run_metrics,
             )
     finally:
         if owned_client and model_client is not None:
@@ -902,6 +1107,7 @@ def rerank_from_db(
     now: datetime | None = None,
 ) -> RadarRunSummary | None:
     """基于 SQLite 已有结构化分析结果与最新偏好/反馈重排，不触发任何模型调用。"""
+    t_start = time.monotonic()
     all_sources = db.list_sources()
     removed_ids = {src.source_id for src in all_sources if src.state == "removed"}
     active_ids = [src.source_id for src in all_sources if src.state != "removed"]
@@ -972,6 +1178,25 @@ def rerank_from_db(
 
     resolved_daily = Path(daily_path)
     db.commit_run(run_id, resolved_daily, status="ok")
+    run_metrics = _build_run_metrics(
+        db,
+        run_id=run_id,
+        mode="rerank",
+        raw_fetched_count=len(items),
+        collected_items=items,
+        today_items=ranked.today,
+        classic_items=ranked.classic,
+        pending_count=len(ranked.pending),
+        rejected_count=len(ranked.rejected),
+        cache_hits=len(cached_analyses),
+        input_tokens=0,
+        output_tokens=0,
+        model_calls=0,
+        duration_seconds=time.monotonic() - t_start,
+        sources_ok=len(active_ids),
+        sources_failed=0,
+    )
+    db.save_run_metrics(run_id, run_metrics)
     return RadarRunSummary(
         run_id=run_id,
         db_path=Path(db.path),
@@ -984,6 +1209,7 @@ def rerank_from_db(
         pending_count=len(ranked.pending),
         rejected_count=len(ranked.rejected),
         used_llm=False,
+        metrics=run_metrics,
     )
 
 

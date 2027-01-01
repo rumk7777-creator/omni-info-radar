@@ -25,7 +25,7 @@ from .candidates import (
     utc_now_iso,
 )
 
-SCHEMA_REVISION = 2
+SCHEMA_REVISION = 3
 
 MIGRATION_1 = """
 CREATE TABLE runs (
@@ -152,11 +152,24 @@ CREATE TABLE IF NOT EXISTS preferences (
 );
 """
 
+MIGRATION_3 = """
+CREATE TABLE IF NOT EXISTS run_metrics (
+    run_id TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+"""
+
+ROLLBACK_3 = """
+DROP TABLE IF EXISTS run_metrics;
+"""
+
 ROLLBACK_2 = """
 DROP TABLE IF EXISTS preferences;
 """
 
 ROLLBACK_1 = """
+DROP TABLE IF EXISTS run_metrics;
 DROP TABLE IF EXISTS preferences;
 DROP TABLE IF EXISTS feedback_events;
 DROP TABLE IF EXISTS feedback;
@@ -210,7 +223,7 @@ class RadarDatabase:
         return int(self._connection.execute("PRAGMA user_version").fetchone()[0])
 
     def migrate(self, target_revision: int = SCHEMA_REVISION) -> None:
-        if target_revision not in {0, 1, SCHEMA_REVISION}:
+        if target_revision not in {0, 1, 2, SCHEMA_REVISION}:
             raise ValueError("没有对应的迁移路径")
         with self._lock:
             current = self.schema_revision
@@ -221,6 +234,10 @@ class RadarDatabase:
                     next_rev, script = 1, MIGRATION_1
                 elif current == 1 and target_revision >= 2:
                     next_rev, script = 2, MIGRATION_2
+                elif current == 2 and target_revision >= 3:
+                    next_rev, script = 3, MIGRATION_3
+                elif current == 3 and target_revision <= 2:
+                    next_rev, script = 2, ROLLBACK_3
                 elif current == 2 and target_revision <= 1:
                     next_rev, script = 1, ROLLBACK_2
                 elif current == 1 and target_revision == 0:
@@ -929,6 +946,131 @@ class RadarDatabase:
                 eligible.append((dt, item))
         eligible.sort(key=lambda pair: pair[0], reverse=True)
         return [item for _, item in eligible[:limit]]
+
+    def save_run_metrics(self, run_id: str, metrics: dict[str, Any]) -> None:
+        now = utc_now_iso()
+        payload = {**metrics, "run_id": run_id, "recorded_at": now}
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                INSERT INTO run_metrics(run_id, payload_json, created_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    created_at = excluded.created_at
+                """,
+                (run_id, _json(payload), now),
+            )
+
+    def get_run_metrics(self, run_id: str | None = None) -> dict[str, Any] | None:
+        if run_id is None:
+            row = self._connection.execute(
+                """
+                SELECT rm.payload_json
+                FROM run_metrics rm
+                JOIN runs r ON r.run_id = rm.run_id
+                ORDER BY r.started_at DESC, r.rowid DESC
+                LIMIT 1
+                """
+            ).fetchone()
+        else:
+            row = self._connection.execute(
+                "SELECT payload_json FROM run_metrics WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+        return _payload(row) if row else None
+
+    def list_run_metrics(self, *, limit: int = 14) -> list[dict[str, Any]]:
+        rows = self._connection.execute(
+            """
+            SELECT rm.payload_json
+            FROM run_metrics rm
+            JOIN runs r ON r.run_id = rm.run_id
+            ORDER BY r.started_at DESC, r.rowid DESC
+            LIMIT ?
+            """,
+            (max(1, int(limit)),),
+        ).fetchall()
+        return [_payload(row) for row in rows]
+
+    def get_previous_recommended_items(self, before_run_id: str) -> dict[str, str]:
+        """返回当前运行之前最近一次已完成运行的推荐条目 {item_id: collected_at}。"""
+        cur = self._connection.execute(
+            "SELECT rowid FROM runs WHERE run_id = ?", (before_run_id,)
+        ).fetchone()
+        if cur is None:
+            return {}
+        prev = self._connection.execute(
+            """
+            SELECT run_id FROM runs
+            WHERE rowid < ? AND status IN ('ok', 'partial')
+            ORDER BY started_at DESC, rowid DESC
+            LIMIT 1
+            """,
+            (int(cur["rowid"]),),
+        ).fetchone()
+        if prev is None:
+            return {}
+        rows = self._connection.execute(
+            """
+            SELECT c.item_id, u.collected_at
+            FROM candidates c
+            JOIN unified_items u ON u.item_id = c.item_id
+            WHERE c.run_id = ? AND c.stage IN ('main', 'explore', 'classic')
+            """,
+            (str(prev["run_id"]),),
+        ).fetchall()
+        return {str(row["item_id"]): str(row["collected_at"] or "") for row in rows}
+
+    def compute_feedback_metrics(self) -> dict[str, Any]:
+        """实时汇总 SQLite 中的有效反馈数、正向反馈率与评价覆盖率。"""
+        fb_row = self._connection.execute(
+            """
+            SELECT
+                SUM(CASE WHEN grade IS NOT NULL OR saved = 1 THEN 1 ELSE 0 END) AS effective_cnt,
+                SUM(CASE WHEN grade IS NOT NULL THEN 1 ELSE 0 END) AS rated_cnt,
+                SUM(CASE WHEN grade IN ('A', 'B') THEN 1 ELSE 0 END) AS positive_cnt
+            FROM feedback
+            """
+        ).fetchone()
+        effective_cnt = int(fb_row["effective_cnt"] or 0) if fb_row else 0
+        rated_cnt = int(fb_row["rated_cnt"] or 0) if fb_row else 0
+        positive_cnt = int(fb_row["positive_cnt"] or 0) if fb_row else 0
+
+        cov_row = self._connection.execute(
+            """
+            SELECT
+                COUNT(DISTINCT i.item_id) AS shown_items,
+                COUNT(DISTINCT CASE WHEN f.grade IS NOT NULL THEN i.item_id END) AS rated_items
+            FROM impressions i
+            LEFT JOIN feedback f ON f.impression_id = i.impression_id
+            """
+        ).fetchone()
+        shown_items = int(cov_row["shown_items"] or 0) if cov_row else 0
+        rated_items = int(cov_row["rated_items"] or 0) if cov_row else 0
+
+        return {
+            "effective_feedback_count": effective_cnt,
+            "rated_feedback_count": rated_cnt,
+            "positive_feedback_count": positive_cnt,
+            "positive_feedback_rate": round(positive_cnt / rated_cnt, 4) if rated_cnt else 0.0,
+            "shown_item_count": shown_items,
+            "rated_item_count": rated_items,
+            "rating_coverage_rate": round(rated_items / shown_items, 4) if shown_items else 0.0,
+        }
+
+    def get_metrics_overview(self, *, limit: int = 14) -> dict[str, Any]:
+        runs = self.list_run_metrics(limit=limit)
+        feedback = self.compute_feedback_metrics()
+        latest = dict(runs[0]) if runs else None
+        if latest is not None:
+            latest.update(feedback)
+        return {
+            "latest": latest,
+            "feedback": feedback,
+            "runs": runs,
+            "run_count": len(runs),
+        }
 
     def get_feed(self, run_id: str | None = None, *, view: str = "today") -> dict[str, Any]:
         if view not in {"today", "classic", "archive"}:

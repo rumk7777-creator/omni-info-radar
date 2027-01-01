@@ -691,6 +691,28 @@ def create_radar_router(
             snapshot = dict(record)
         return _public_preferences(snapshot, simulated)
 
+    @router.get("/metrics")
+    def get_metrics(limit: int = Query(default=14, ge=1, le=90)) -> dict[str, Any]:
+        if sqlite_db is not None:
+            overview = sqlite_db.get_metrics_overview(limit=limit)
+            overview["simulated"] = simulated
+            return overview
+        return {
+            "latest": None,
+            "feedback": {
+                "effective_feedback_count": 0,
+                "rated_feedback_count": 0,
+                "positive_feedback_count": 0,
+                "positive_feedback_rate": 0.0,
+                "shown_item_count": 0,
+                "rated_item_count": 0,
+                "rating_coverage_rate": 0.0,
+            },
+            "runs": [],
+            "run_count": 0,
+            "simulated": simulated,
+        }
+
     return router
 
 
