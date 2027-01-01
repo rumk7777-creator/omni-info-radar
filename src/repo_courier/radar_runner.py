@@ -1059,6 +1059,14 @@ def run_radar(
             elif sources_failed:
                 run_status = "partial"
             db.commit_run(run_id, resolved_daily, status=run_status)
+            discovered_count = 0
+            try:
+                from .discovery import discover_candidate_sources
+
+                discovered = discover_candidate_sources(db)
+                discovered_count = len(discovered)
+            except Exception as exc:
+                logger.warning("轻量信源反向发现降级跳过: %s", exc)
             run_metrics = _build_run_metrics(
                 db,
                 run_id=run_id,
@@ -1078,6 +1086,7 @@ def run_radar(
                 sources_ok=sources_ok,
                 sources_failed=sources_failed,
             )
+            run_metrics["discovered_sources_count"] = discovered_count
             db.save_run_metrics(run_id, run_metrics)
 
             failure_pairs = tuple(

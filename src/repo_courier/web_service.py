@@ -587,6 +587,20 @@ def create_radar_router(
             raise HTTPException(status_code=400, detail="日期范围起始不能晚于结束")
         sources = sorted({source.strip() for source in (payload.sources or []) if source.strip()})
         now = datetime.now(timezone.utc)
+        x_verifications: list[dict[str, Any]] = []
+        discovered_sources: list[dict[str, Any]] = []
+        if payload.mode == "investigate" and topic:
+            from .sources.x_verify import extract_x_status_urls, verify_x_post
+
+            x_urls = extract_x_status_urls(topic)
+            if x_urls:
+                results = [verify_x_post(x_url) for x_url in x_urls[:3]]
+                x_verifications = [res.to_dict() for res in results]
+                if sqlite_db is not None:
+                    from .discovery import discover_candidate_sources
+
+                    discovered = discover_candidate_sources(sqlite_db, x_results=results)
+                    discovered_sources = [src.to_dict() for src in discovered]
         with state.lock:
             # 运行中合并重复触发：同模式（调查还需同题目）的运行中任务直接复用。
             for existing in state._data["runs"].values():
@@ -615,9 +629,18 @@ def create_radar_router(
                 "items": [],
                 "summary": "",
             }
+            if x_verifications:
+                record["x_verifications"] = x_verifications
+            if discovered_sources:
+                record["discovered_sources"] = discovered_sources
             state._data["runs"][record["run_id"]] = record
             state.commit_locked()
-        return JSONResponse(status_code=202, content=public_run(record, deduplicated=False))
+        body_out = public_run(record, deduplicated=False)
+        if x_verifications:
+            body_out["x_verifications"] = x_verifications
+        if discovered_sources:
+            body_out["discovered_sources"] = discovered_sources
+        return JSONResponse(status_code=202, content=body_out)
 
     @router.get("/runs/{run_id}")
     def get_run(run_id: str) -> dict[str, Any]:
@@ -710,6 +733,40 @@ def create_radar_router(
             },
             "runs": [],
             "run_count": 0,
+            "simulated": simulated,
+        }
+
+    @router.post("/x/verify")
+    def post_x_verify(payload: dict[str, Any]) -> dict[str, Any]:
+        url = str(payload.get("url") or "").strip()
+        if not url:
+            raise HTTPException(status_code=400, detail="请提供 X 单帖链接 url")
+        from .sources.x_verify import verify_x_post
+
+        result = verify_x_post(url)
+        discovered: list[dict[str, Any]] = []
+        if sqlite_db is not None and result.status == "ok":
+            from .discovery import discover_candidate_sources
+
+            discovered = [
+                src.to_dict() for src in discover_candidate_sources(sqlite_db, x_results=[result])
+            ]
+        return {
+            **result.to_dict(),
+            "discovered_sources": discovered,
+            "simulated": simulated,
+        }
+
+    @router.post("/sources/discover")
+    def post_discover_sources(max_new: int = Query(default=20, ge=1, le=50)) -> dict[str, Any]:
+        if sqlite_db is None:
+            return {"discovered": [], "count": 0, "simulated": simulated}
+        from .discovery import discover_candidate_sources
+
+        added = discover_candidate_sources(sqlite_db, max_new=max_new)
+        return {
+            "discovered": [src.to_dict() for src in added],
+            "count": len(added),
             "simulated": simulated,
         }
 

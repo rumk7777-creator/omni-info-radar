@@ -4,6 +4,7 @@ from .hn import HackerNewsCommentsAdapter
 from .linuxdo import LinuxDoAdapter
 from .rss import RssAtomAdapter
 from .v2ex import V2exPublicAdapter
+from .x_verify import XVerifyResult, extract_x_status_urls, parse_x_status_url, verify_x_post
 
 
 def default_adapters() -> dict[str, SourceAdapter]:
@@ -34,5 +35,9 @@ __all__ = [
     "SourceCollector",
     "SourceResult",
     "V2exPublicAdapter",
+    "XVerifyResult",
     "default_adapters",
+    "extract_x_status_urls",
+    "parse_x_status_url",
+    "verify_x_post",
 ]
