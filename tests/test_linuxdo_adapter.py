@@ -85,7 +85,8 @@ def test_linuxdo_adapter_parses_topics_and_dedups_cursor(
     assert t1.content_status == "summary"
     assert t1.metadata["like_count"] == 32
     assert t1.metadata["tags"] == ["ai", "proxy"]
-    assert t2.content_status == "title_only"
+    assert t2.content_status == "meta"
+    assert "回复" in t2.summary
     assert t2.author == "trinity"
 
     second = adapter.fetch(source, cursor=first.next_cursor)

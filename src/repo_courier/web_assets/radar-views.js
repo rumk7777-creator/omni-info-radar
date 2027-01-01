@@ -88,7 +88,12 @@
       class: "desc" + (finding.pending ? " pending" : finding.low ? " lead" : ""),
       text: finding.pending ? finding.text : (finding.low ? t("lead") + "：" + finding.text : finding.text),
     }));
-    node.append(div("flex between rowend", gradesWidget(key), originalLink(entry)));
+    const actions = div(
+      "flex",
+      btn({ class: "link", dataset: { read: key }, title: t("read") }, t("read")),
+      originalLink(entry),
+    );
+    node.append(div("flex between rowend", gradesWidget(key), actions));
     return node;
   }
 

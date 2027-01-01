@@ -101,6 +101,10 @@ class LinuxDoAdapter(SourceAdapter):
             published_at = iso_datetime(
                 str(topic.get("created_at") or topic.get("bumped_at") or "")
             )
+            posts_count = int(topic.get("posts_count") or 0)
+            views = int(topic.get("views") or 0)
+            like_count = int(topic.get("like_count") or 0)
+            meta_summary = f"{posts_count} 条回复 · {views} 次浏览 · {like_count} 赞"
             items.append(
                 UnifiedItem(
                     item_id=stable_item_id("linuxdo", source.source_id, topic_id),
@@ -110,19 +114,19 @@ class LinuxDoAdapter(SourceAdapter):
                     collector=self.collector,
                     title=title,
                     url=topic_url,
-                    content=excerpt,
-                    summary=excerpt[:200],
+                    content=excerpt or meta_summary,
+                    summary=excerpt[:200] if excerpt else meta_summary,
                     published_at=published_at,
                     collected_at=collected_at,
                     content_type="post",
-                    content_status="summary" if excerpt else "title_only",
+                    content_status="summary" if excerpt else "meta",
                     metadata={
                         "topic_id": topic_id,
                         "category_id": topic.get("category_id"),
                         "tags": tags,
-                        "posts_count": int(topic.get("posts_count") or 0),
-                        "views": int(topic.get("views") or 0),
-                        "like_count": int(topic.get("like_count") or 0),
+                        "posts_count": posts_count,
+                        "views": views,
+                        "like_count": like_count,
                     },
                     raw={"id": topic_id, "title": title, "slug": slug},
                     author=author,

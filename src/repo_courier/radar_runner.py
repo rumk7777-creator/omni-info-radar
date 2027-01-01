@@ -426,6 +426,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sources", help="自定义信源 YAML/JSON 文件路径")
     parser.add_argument("--only", help="仅抓取指定 source_id（逗号分隔）")
     parser.add_argument("--proxy", help="可选代理地址，如 socks5://...（写入当前进程代理环境变量）")
+    parser.add_argument("--today-limit", type=int, default=10, help="今日精选条数上限，默认 10")
     parser.add_argument("--no-llm", action="store_true", help="跳过模型调用，按规则基础分快速实跑")
     parser.add_argument("--verbose", action="store_true", help="输出调试日志")
     return parser
@@ -453,10 +454,12 @@ def main(argv: list[str] | None = None) -> int:
             sources = [src for src in sources if src.source_id in wanted]
             if not sources:
                 raise ValueError(f"未匹配到指定信源: {args.only}")
+        cfg = RankingConfig(today_limit=max(1, int(args.today_limit)))
         summary = run_radar(
             db_path=args.db,
             daily_path=args.daily,
             sources=sources,
+            ranking_config=cfg,
             use_llm=not args.no_llm,
         )
     except Exception as exc:

@@ -94,7 +94,7 @@
   function findingOf(entry) {
     const analysis = entry.analysis || {};
     const item = entry.item || {};
-    const pending = item.content_status === "title_only" || (analysis.analysis_status && analysis.analysis_status !== "ok") || !analysis.claim;
+    const pending = item.content_status === "title_only" || analysis.analysis_status === "pending" || !analysis.claim;
     return pending ? { pending: true, text: "" } : { pending: false, text: String(analysis.claim) };
   }
 
@@ -205,7 +205,8 @@
   function canExpandOriginal(entry) {
     const item = entry.item || {};
     const content = typeof item.content === "string" ? item.content.trim() : "";
-    return item.content_status === "full" && content.length > 0 && content !== (item.title || "").trim();
+    const okStatus = item.content_status === "full" || item.content_status === "summary";
+    return okStatus && content.length > 0 && content !== (item.title || "").trim();
   }
 
   function originalSections(entry) {
